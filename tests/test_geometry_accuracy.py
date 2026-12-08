@@ -250,3 +250,29 @@ def test_regularize_walls_squares_jagged_rectangle_and_drops_cloud():
     out = main.extract_polys(main.regularize_walls(unary_union([jag, cloud])))
     assert len(out) == 1
     assert len(out[0].exterior.coords) == 5        # exact rectangle
+
+
+def test_schedule_openings_are_placed_in_their_wall_gaps(tmp_path):
+    """10 x 8 m flat: a 1.8 m window gap in the bottom wall (tag W1) and a 0.9 m door gap in the
+    partition (tag D1), plus a schedule. Both must be placed in 3D in the right gap."""
+    def build(msp):
+        r = lambda x1, y1, x2, y2: msp.add_lwpolyline([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], close=True, dxfattribs={"layer": "WALLS"})
+        r(0, 0, 2000, 230); r(3800, 0, 10000, 230)                     # bottom wall, window gap x = 2.0..3.8
+        r(0, 7770, 10000, 8000); r(0, 230, 230, 7770); r(9770, 230, 10000, 7770)
+        r(5000, 230, 5115, 3500); r(5000, 4400, 5115, 7770)             # partition, door gap y = 3.5..4.4
+        t = lambda s, x, y: msp.add_text(s, dxfattribs={"insert": (x, y), "height": 150})
+        t("W1", 2800, -400); t("D1", 5300, 3900)
+        t("W1 - 1800 x 1200", 20000, 1000); t("D1 - 900 x 2100", 20000, 600)   # schedule (outside the plan)
+    _, audit, _, boq = main.parse_dxf_to_3d(_dxf_bytes(build, tmp_path), 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", "")
+    assert audit["openings_tagged"] == 2
+    assert audit["openings_placed_3d"] == 2
+    sched = boq["summary"]["openings_schedule"]
+    assert sched["W1"]["kind"] == "window" and sched["D1"]["kind"] == "door"
+
+
+def test_find_wall_gaps_against_a_corner():
+    """Door next to a corner: one side is a wall end, the other a perpendicular wall face."""
+    from shapely.geometry import box as sbox
+    walls = unary_union([sbox(0, 0, 0.15, 5), sbox(0, 5, 6, 5.15), sbox(1.05, 2.0, 4.0, 2.15)])   # gap 0.15..1.05 at y~2
+    gaps = main.find_wall_gaps(walls)
+    assert any(abs(g["w"] - 0.9) < 0.03 for g in gaps)

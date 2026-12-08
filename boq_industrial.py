@@ -1,9 +1,10 @@
 import csv
+import html
 import io
 import math
 import re
 from datetime import datetime
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 try:
@@ -123,7 +124,8 @@ def _estimate_flats_from_labels(room_labels) -> int:
     kitchens = sum(1 for l in (room_labels or []) if "KITCHEN" in str(l.get("name", "")).upper())
     livings = sum(1 for l in (room_labels or []) if "LIVING" in str(l.get("name", "")).upper())
     est = max(kitchens, livings)
-    return est if est >= 1 else 4
+    # No kitchen/living labels found: assume a single unit rather than inventing extra flats.
+    return est if est >= 1 else 1
 
 
 def compute_industrial_boq(
@@ -230,7 +232,10 @@ def compute_industrial_boq(
 
     # 3. External vs. Internal Wall Faces
     total_wall_face_m = walls_in_slab.length
-    ext_boundary_band = solid_footprint.boundary.buffer(0.65)
+    # External face = wall edges lying ON the slab's outer perimeter (small tolerance only).
+    # A wide band would also catch the inner face of external walls and bill it as façade.
+    outer_rings = unary_union([LineString(p.exterior.coords) for p in _extract_polys(solid_footprint)])
+    ext_boundary_band = outer_rings.buffer(0.03)
     ext_wall_face_m = walls_in_slab.boundary.intersection(ext_boundary_band).length
     int_wall_face_m = max(0.0, total_wall_face_m - ext_wall_face_m)
 
@@ -750,6 +755,8 @@ def boq_to_xlsx_bytes(boq_data: dict) -> bytes:
 
 
 def boq_to_printable_html(boq_data: dict) -> str:
+    esc = html.escape
+    project = esc(str(boq_data["meta"]["project_name"]))
     s = boq_data["summary"]
     f = s["financials"]
     a = s["assumptions"]
@@ -781,7 +788,7 @@ def boq_to_printable_html(boq_data: dict) -> str:
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>Industrial BOQ Report — {boq_data['meta']['project_name']}</title>
+<title>Industrial BOQ Report — {project}</title>
 <style>
   body {{ font-family: 'Segoe UI', system-ui, sans-serif; color: #0f172a; margin: 26px; background: #fff; }}
   .hdr {{ display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 3px solid #0f172a; padding-bottom: 10px; margin-bottom: 16px; }}
@@ -816,7 +823,7 @@ def boq_to_printable_html(boq_data: dict) -> str:
 <div class="hdr">
   <div>
     <h1>INDUSTRIAL BILL OF QUANTITIES &amp; COST REPORT</h1>
-    <div class="sub">Project: <b>{boq_data['meta']['project_name']}</b> | Scope: <b>{s['mode_label']}</b> | Floors: <b>{s['num_floors']}</b> | Flats/Flr: <b>{s['flats_per_floor']}</b> | Height: {a['floor_height_m']}m</div>
+    <div class="sub">Project: <b>{project}</b> | Scope: <b>{s['mode_label']}</b> | Floors: <b>{s['num_floors']}</b> | Flats/Flr: <b>{s['flats_per_floor']}</b> | Height: {a['floor_height_m']}m</div>
   </div>
   <button class="print-btn no-print" onclick="window.print()">Print / Save as PDF</button>
 </div>

@@ -134,234 +134,35 @@ def is_sheet_border_or_titleblock(rect, page_w: float, page_h: float) -> bool:
         return False
     if page_w > 1200 and rect.x0 > page_w * 0.87:
         return True
-    if rect.width > page_w * 0.75 or rect.height > page_h * 0.75:
-        return True
-    if rect.x0 < 20.0 and rect.y0 < 20.0:
+    # A sheet frame spans nearly the whole page in BOTH directions. Large plans drawn as a
+    # single path (common in CAD exports) can exceed 75% in one direction, so must be kept.
+    if rect.width > page_w * 0.85 and rect.height > page_h * 0.85:
         return True
     return False
 
 
-# ===================== BOQ ESTIMATION ENGINE =====================
-def _safe_union(polys):
-    valid = [p.buffer(0) for p in (polys or []) if p is not None and not p.is_empty]
-    return unary_union(valid) if valid else Polygon()
+# Text that marks a real slab cut-out (shaft / duct / void). Only enclosed regions carrying
+# one of these labels are removed from the slab; unlabelled rooms are never cut.
+VOID_KEYWORDS = ("DUCT", "SHAFT", "OTS", "CUT OUT", "CUTOUT", "CUT-OUT", "VOID", "OPEN TO SKY")
 
 
-def _split_rcc_vs_masonry(walls_union, rcc_min_thick: float = 0.175):
-    """Separates thick RCC walls/columns (>= 175mm) from thin partition walls (< 175mm)."""
-    if walls_union is None or walls_union.is_empty:
-        return Polygon(), Polygon()
-    half_t = rcc_min_thick / 2.0
-    rcc_core = walls_union.buffer(-half_t, join_style=2)
-    if rcc_core.is_empty:
-        return Polygon(), walls_union
-    rcc_geom = rcc_core.buffer(half_t + 0.005, join_style=2).intersection(walls_union)
-    masonry_geom = walls_union.difference(rcc_geom)
-    return rcc_geom, masonry_geom
+def is_void_text(upper: str) -> bool:
+    return any(k in upper for k in VOID_KEYWORDS)
 
 
-def _ft_str_to_m(s: str) -> float:
-    m = re.match(r"(\d{1,2})\s*'\s*-?\s*(\d{0,2})", s.strip())
-    if not m:
-        return 0.0
-    ft = float(m.group(1))
-    inch = float(m.group(2)) if m.group(2) else 0.0
-    return (ft + inch / 12.0) * 0.3048
-
-
-def _parse_single_dim_m(dim_text: str):
-    if not dim_text:
-        return None
-    m_m = DIM_M_REGEX.search(dim_text)
-    if m_m:
-        return float(m_m.group(1)), float(m_m.group(2))
-    m_mm = DIM_MM_REGEX.search(dim_text)
-    if m_mm:
-        return float(m_mm.group(1)) / 1000.0, float(m_mm.group(2)) / 1000.0
-    m_ft = DIM_FT_REGEX.search(dim_text)
-    if m_ft:
-        return _ft_str_to_m(m_ft.group(1)), _ft_str_to_m(m_ft.group(2))
-    return None
-
-
-def _parse_label_areas(room_labels):
-    """Returns (total_sqm, matched_count, total_count) from printed CAD room dimensions."""
-    total_sqm = 0.0
-    matched = 0
-    labels = room_labels or []
-    for lbl in labels:
-        dims = _parse_single_dim_m(str(lbl.get("dim", "") or ""))
-        if dims:
-            total_sqm += dims[0] * dims[1]
-            matched += 1
-    return round(total_sqm, 2), matched, len(labels)
-
-
-def compute_boq(
-    walls_union,
-    solid_footprint,
-    toilet_floors=None,
-    sitout_floors=None,
-    wash_floors=None,
-    room_labels=None,
-    floor_height: float = 3.00,
-    slab_thickness: float = 0.15,
-    dado_height: float = 2.10,
-    ext_opening_pct: float = 18.0,
-    int_opening_pct: float = 12.0,
-    rcc_min_thick: float = 0.175,
-    cx: float = 0.0,
-    cy: float = 0.0,
-):
-    toilet_floors = toilet_floors or []
-    sitout_floors = sitout_floors or []
-    wash_floors = wash_floors or []
-    room_labels = room_labels or []
-
-    clear_height = max(floor_height - slab_thickness, 2.10)
-    ext_factor = max(0.0, 1.0 - (ext_opening_pct / 100.0))
-    int_factor = max(0.0, 1.0 - (int_opening_pct / 100.0))
-
-    # 1. Footprint & Flooring Breakdown
-    gross_slab_sqm = solid_footprint.area if solid_footprint and not solid_footprint.is_empty else 0.0
-    walls_in_slab = walls_union.intersection(solid_footprint) if (walls_union and not walls_union.is_empty) else Polygon()
-    wall_footprint_sqm = walls_in_slab.area
-    net_floor_geom = solid_footprint.difference(walls_union) if (solid_footprint and not solid_footprint.is_empty) else Polygon()
-    net_carpet_sqm = net_floor_geom.area
-
-    toilet_u = _safe_union(toilet_floors).intersection(net_floor_geom)
-    sitout_u = _safe_union(sitout_floors).intersection(net_floor_geom)
-    wash_u = _safe_union(wash_floors).intersection(net_floor_geom)
-
-    # Fallback: if PDF has no sunk-slab fills, detect Toilet / Balcony / Wash from room labels & enclosed polygons
-    room_cells = [p for p in extract_polys(solid_footprint.difference(walls_union.buffer(0.08))) if 0.8 <= p.area <= 28.0]
-    fb_toilet_sqm, fb_toilet_perim = 0.0, 0.0
-    fb_sitout_sqm = 0.0
-    fb_wash_sqm, fb_wash_perim = 0.0, 0.0
-    if toilet_u.is_empty or sitout_u.is_empty or wash_u.is_empty:
-        for lbl in room_labels:
-            nm = str(lbl.get("name", "")).upper()
-            pt = Point(lbl["x"] + cx, lbl["y"] + cy)
-            cell = next((c for c in room_cells if c.contains(pt)), None)
-            dims = _parse_single_dim_m(str(lbl.get("dim", "") or ""))
-            area_est = cell.area if cell is not None else (dims[0] * dims[1] if dims else 0.0)
-            perim_est = cell.length if cell is not None else (2.0 * (dims[0] + dims[1]) if dims else 0.0)
-            if any(k in nm for k in ("TOILET", "BATH", "WC")):
-                if toilet_u.is_empty:
-                    fb_toilet_sqm += area_est if area_est > 0 else 3.2
-                    fb_toilet_perim += perim_est if perim_est > 0 else 7.2
-            elif any(k in nm for k in ("DRY BALCONY", "WASH", "UTILITY")):
-                if wash_u.is_empty:
-                    fb_wash_sqm += area_est if area_est > 0 else 3.5
-                    fb_wash_perim += perim_est if perim_est > 0 else 7.5
-            elif any(k in nm for k in ("BALCONY", "SITOUT", "TERRACE", "VERANDAH")):
-                if sitout_u.is_empty:
-                    fb_sitout_sqm += area_est if area_est > 0 else 5.0
-
-    toilet_sqm = toilet_u.area if not toilet_u.is_empty else fb_toilet_sqm
-    sitout_sqm = sitout_u.area if not sitout_u.is_empty else fb_sitout_sqm
-    wash_sqm = wash_u.area if not wash_u.is_empty else fb_wash_sqm
-    wet_total_sqm = toilet_sqm + sitout_sqm + wash_sqm
-    main_vitrified_sqm = max(0.0, net_carpet_sqm - wet_total_sqm)
-
-    # 2. Structural RCC vs. AAC Partition Masonry
-    rcc_geom, masonry_geom = _split_rcc_vs_masonry(walls_in_slab, rcc_min_thick=rcc_min_thick)
-    rcc_footprint_sqm = rcc_geom.area
-    masonry_footprint_sqm = masonry_geom.area
-
-    rcc_wall_cum = rcc_footprint_sqm * floor_height * ext_factor
-    rcc_slab_cum = gross_slab_sqm * slab_thickness
-
-    masonry_perim = masonry_geom.length
-    masonry_centerline_m = masonry_perim / 2.0
-    masonry_area_sqm = masonry_centerline_m * clear_height * int_factor
-    masonry_vol_cum = masonry_footprint_sqm * clear_height * int_factor
-
-    # 3. External vs. Internal Wall Faces
-    total_wall_face_m = walls_in_slab.length
-    ext_boundary_band = solid_footprint.boundary.buffer(0.65)
-    ext_wall_face_m = walls_in_slab.boundary.intersection(ext_boundary_band).length
-    int_wall_face_m = max(0.0, total_wall_face_m - ext_wall_face_m)
-
-    # 4. Wet Area Dado, Waterproofing & Skirting
-    toilet_perim_m = toilet_u.length if not toilet_u.is_empty else fb_toilet_perim
-    toilet_dado_sqm = max(0.0, toilet_perim_m * dado_height * 0.88)
-
-    wet_perim_m = toilet_perim_m + (wash_u.length if not wash_u.is_empty else fb_wash_perim)
-    waterproofing_sqm = wet_total_sqm + (wet_perim_m * 0.30)
-
-    skirting_rmt = max(0.0, (int_wall_face_m - toilet_perim_m) * int_factor)
-
-    # 5. Plaster & Painting
-    int_plaster_sqm = max(0.0, (int_wall_face_m * clear_height * int_factor) - toilet_dado_sqm)
-    ext_plaster_sqm = ext_wall_face_m * floor_height * ext_factor
-    ceiling_paint_sqm = net_carpet_sqm
-
-    # 6. Audit Cross-Check against CAD Text Dimensions
-    parsed_text_sqm, dims_matched, dims_total = _parse_label_areas(room_labels)
-
-    items = [
-        {"category": "Structure (RCC)", "item": "RCC Floor Slab Concrete", "unit": "cu.m", "net_qty": round(rcc_slab_cum, 2), "wastage_pct": 3.0, "procure_qty": round(rcc_slab_cum * 1.03, 2)},
-        {"category": "Structure (RCC)", "item": f"RCC Shear Walls & Columns (>= {int(rcc_min_thick*1000)}mm)", "unit": "cu.m", "net_qty": round(rcc_wall_cum, 2), "wastage_pct": 3.0, "procure_qty": round(rcc_wall_cum * 1.03, 2)},
-        {"category": "Masonry", "item": f"AAC Blockwork Partitions (< {int(rcc_min_thick*1000)}mm)", "unit": "sq.m", "net_qty": round(masonry_area_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(masonry_area_sqm * 1.05, 2)},
-        {"category": "Masonry", "item": "AAC Blockwork Volume", "unit": "cu.m", "net_qty": round(masonry_vol_cum, 2), "wastage_pct": 5.0, "procure_qty": round(masonry_vol_cum * 1.05, 2)},
-        {"category": "Flooring", "item": "Main Vitrified Tile Flooring (Living/Bed/Kitchen/Lobby)", "unit": "sq.m", "net_qty": round(main_vitrified_sqm, 2), "wastage_pct": 7.0, "procure_qty": round(main_vitrified_sqm * 1.07, 2)},
-        {"category": "Flooring", "item": "Anti-Skid Toilet Flooring", "unit": "sq.m", "net_qty": round(toilet_sqm, 2), "wastage_pct": 8.0, "procure_qty": round(toilet_sqm * 1.08, 2)},
-        {"category": "Flooring", "item": "Balcony / Sitout Anti-Skid Flooring", "unit": "sq.m", "net_qty": round(sitout_sqm, 2), "wastage_pct": 7.0, "procure_qty": round(sitout_sqm * 1.07, 2)},
-        {"category": "Flooring", "item": "Dry Balcony / Wash Area Flooring", "unit": "sq.m", "net_qty": round(wash_sqm, 2), "wastage_pct": 8.0, "procure_qty": round(wash_sqm * 1.08, 2)},
-        {"category": "Flooring", "item": f"Toilet Wall Dado Tiling (up to {dado_height:.1f}m)", "unit": "sq.m", "net_qty": round(toilet_dado_sqm, 2), "wastage_pct": 10.0, "procure_qty": round(toilet_dado_sqm * 1.10, 2)},
-        {"category": "Flooring", "item": "Vitrified Tile Skirting (100mm)", "unit": "RMT", "net_qty": round(skirting_rmt, 2), "wastage_pct": 7.0, "procure_qty": round(skirting_rmt * 1.07, 2)},
-        {"category": "Waterproofing", "item": "Wet Area Waterproofing (Floor + 300mm Turn-up)", "unit": "sq.m", "net_qty": round(waterproofing_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(waterproofing_sqm * 1.05, 2)},
-        {"category": "Finishes", "item": "Internal Gypsum / Plaster (Net of Dado & Openings)", "unit": "sq.m", "net_qty": round(int_plaster_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(int_plaster_sqm * 1.05, 2)},
-        {"category": "Finishes", "item": "Internal Wall Putty & Emulsion Paint", "unit": "sq.m", "net_qty": round(int_plaster_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(int_plaster_sqm * 1.05, 2)},
-        {"category": "Finishes", "item": "Ceiling Putty & OBD Paint", "unit": "sq.m", "net_qty": round(ceiling_paint_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(ceiling_paint_sqm * 1.05, 2)},
-        {"category": "Finishes", "item": "External Sand-Faced Plaster & Weathercoat Paint", "unit": "sq.m", "net_qty": round(ext_plaster_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(ext_plaster_sqm * 1.05, 2)},
-    ]
-
-    return {
-        "summary": {
-            "gross_slab_sqm": round(gross_slab_sqm, 2),
-            "gross_slab_sqft": round(gross_slab_sqm * SQM_TO_SQFT, 1),
-            "net_carpet_sqm": round(net_carpet_sqm, 2),
-            "net_carpet_sqft": round(net_carpet_sqm * SQM_TO_SQFT, 1),
-            "wall_footprint_sqm": round(wall_footprint_sqm, 2),
-            "parsed_cad_text_sqm": parsed_text_sqm,
-            "dims_matched": dims_matched,
-            "dims_total": dims_total,
-            "assumptions": {
-                "floor_height_m": floor_height,
-                "slab_thickness_m": slab_thickness,
-                "clear_height_m": round(clear_height, 2),
-                "ext_opening_deduction_pct": ext_opening_pct,
-                "int_opening_deduction_pct": int_opening_pct,
-            },
-        },
-        "items": items,
-    }
-
-
-def boq_to_csv_bytes(boq_data) -> bytes:
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    s = boq_data["summary"]
-    a = s["assumptions"]
-    writer.writerow(["ARCH3D STUDIO - AUTOMATED BOQ ESTIMATION REPORT"])
-    writer.writerow(["Gross Slab Area (sq.m)", s["gross_slab_sqm"], "Gross Slab Area (sq.ft)", s["gross_slab_sqft"]])
-    writer.writerow(["Net Clear Floor Area (sq.m)", s["net_carpet_sqm"], "Net Clear Floor Area (sq.ft)", s["net_carpet_sqft"]])
-    writer.writerow(["Wall Footprint Area (sq.m)", s["wall_footprint_sqm"], "CAD Text Audit Area (sq.m)", s["parsed_cad_text_sqm"]])
-    writer.writerow(["Floor Height (m)", a["floor_height_m"], "Slab Thickness (m)", a["slab_thickness_m"], "Ext/Int Opening Ded. (%)", f"{a['ext_opening_deduction_pct']}% / {a['int_opening_deduction_pct']}%"])
-    writer.writerow([])
-    writer.writerow(["Category", "BOQ Line Item", "Unit", "Net Measured Qty", "Wastage %", "Procurement Qty"])
-    for row in boq_data["items"]:
-        writer.writerow([
-            row["category"],
-            row["item"],
-            row["unit"],
-            row["net_qty"],
-            row["wastage_pct"],
-            row["procure_qty"],
-        ])
-    return buf.getvalue().encode("utf-8-sig")
+def extract_void_markers_pdf(page, scale: float, page_w: float, page_h: float):
+    pts = []
+    for block in page.get_text("dict").get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            txt = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+            x0, y0, x1, y1 = line["bbox"]
+            if not txt or (page_w > 1200 and x0 > page_w * 0.87):
+                continue
+            if is_void_text(" ".join(txt.upper().split())):
+                pts.append((((x0 + x1) / 2.0) * scale, (page_h - (y0 + y1) / 2.0) * scale))
+    return pts
 
 
 # ===================== LABEL & FILE PARSERS =====================
@@ -520,6 +321,69 @@ def extrude_list(polys, z_bottom: float, z_top: float, rgba):
     return meshes
 
 
+DOUBLE_LINE_MAX_WALL = 0.40  # widest gap between two parallel lines still treated as one wall (m)
+
+
+def double_line_wall_faces(lines, max_wall_thick: float = DOUBLE_LINE_MAX_WALL):
+    """Turns double-line wall drafting (two parallel edges) into solid wall polygons.
+
+    1. Caps open wall ends: dangling line endpoints are paired with the nearest other
+       dangling endpoint within one wall thickness (door / window jambs drawn open).
+    2. Polygonizes the noded line network and keeps only the thin faces (wall cores);
+       wide faces are rooms and are discarded.
+    """
+    from shapely.ops import polygonize
+    from shapely.strtree import STRtree
+
+    lines = [ln for ln in lines if ln.length > 1e-6]
+    if not lines:
+        return []
+    tree = STRtree(lines)
+    snap = 0.003
+    dangles = []
+    for i, ln in enumerate(lines):
+        coords = list(ln.coords)
+        if coords[0] == coords[-1]:
+            continue
+        for c in (coords[0], coords[-1]):
+            p = Point(c)
+            touching = [j for j in tree.query(p.buffer(snap)) if j != i and lines[j].distance(p) <= snap]
+            if not touching:
+                dangles.append(p)
+
+    caps, used = [], set()
+    pairs = []
+    for i, p in enumerate(dangles):
+        for j in range(i + 1, len(dangles)):
+            d = p.distance(dangles[j])
+            if 0.03 <= d <= max_wall_thick:
+                pairs.append((d, i, j))
+    for d, i, j in sorted(pairs):
+        if i in used or j in used:
+            continue
+        used.update((i, j))
+        caps.append(LineString([dangles[i], dangles[j]]))
+    # Unpaired loose ends: close onto the nearest opposite wall line within one wall thickness.
+    from shapely.ops import nearest_points
+    for i, p in enumerate(dangles):
+        if i in used:
+            continue
+        best, best_d = None, max_wall_thick
+        for j in tree.query(p.buffer(max_wall_thick)):
+            ln = lines[j]
+            d = ln.distance(p)
+            if 0.03 <= d <= best_d:
+                best, best_d = ln, d
+        if best is not None:
+            caps.append(LineString([p, nearest_points(best, p)[0]]))
+
+    faces = []
+    for f in polygonize(unary_union(lines + caps)):
+        if f.area > 1e-4 and is_real_wall(f, max_wall_thick):
+            faces.append(f)
+    return faces
+
+
 def build_3d_scene_from_geometry(
     rcc_polygons,
     masonry_lines,
@@ -536,6 +400,8 @@ def build_3d_scene_from_geometry(
     slab_thickness: float = 0.15,
     ext_opening_pct: float = 18.0,
     int_opening_pct: float = 12.0,
+    void_markers=None,
+    flats_per_floor: int = 0,
 ):
     window_lines = window_lines or []
     door_leaf_lines = door_leaf_lines or []
@@ -566,6 +432,14 @@ def build_3d_scene_from_geometry(
                     wall_polys.append(cluster.simplify(0.05, preserve_topology=True))
 
         if straight_lines:
+            # Double-line walls -> exact solid faces; their edge lines need no thin strip.
+            dl_faces = double_line_wall_faces(straight_lines)
+            if dl_faces:
+                wall_polys.extend(dl_faces)
+                covered = unary_union(dl_faces).buffer(0.003)
+                straight_lines = [ln for ln in straight_lines if not covered.contains(ln)]
+        if straight_lines:
+            # Remaining single-line walls / near-miss linework: legacy thin-strip + seal.
             mas_raw = unary_union([ln.buffer(line_thickness / 2.0, cap_style=2, join_style=2) for ln in straight_lines])
             if not mas_raw.is_empty:
                 r = max(seal_radius, 0.09)
@@ -663,20 +537,29 @@ def build_3d_scene_from_geometry(
     room_labels = label_builder(cx, cy)
 
     try:
-        foot_src = unary_union([walls_union] + [ln.buffer(0.15) for ln in window_lines]) if window_lines else walls_union
-        solid_footprint = foot_src.buffer(4.8, cap_style=3, join_style=2).buffer(-4.65, cap_style=3, join_style=2).simplify(0.02, preserve_topology=True)
+        # Morphological closing with the SAME radius out and back, so the slab edge sits
+        # exactly on the outer wall faces (an asymmetric closing inflates the slab).
+        foot_src = unary_union([walls_union] + [ln.buffer(0.02, cap_style=2) for ln in window_lines]) if window_lines else walls_union
+        close_r = 4.8
+        solid_footprint = foot_src.buffer(close_r, cap_style=3, join_style=2).buffer(-close_r, cap_style=3, join_style=2).simplify(0.005, preserve_topology=True)
         if solid_footprint.is_empty or not solid_footprint.is_valid:
             solid_footprint = box(min_x, min_y, max_x, max_y)
     except Exception:
         solid_footprint = box(min_x, min_y, max_x, max_y)
 
-    lbl_pts = [(l["x"] + cx, l["y"] + cy) for l in room_labels]
-    void_cuts = [
-        v for v in extract_polys(solid_footprint.difference(walls_union.buffer(0.08)))
-        if 2.5 < v.area < 150.0
-        and not v.buffer(0.1).intersects(solid_footprint.boundary)
-        and not any(v.contains(Point(pt)) for pt in lbl_pts)
-    ]
+    # Cut slab voids ONLY where the drawing labels a shaft / duct / OTS / cut-out.
+    # Unlabelled enclosed regions are rooms and must stay part of the slab.
+    lbl_pts = [Point(l["x"] + cx, l["y"] + cy) for l in room_labels]
+    markers = [Point(p) for p in (void_markers or [])]
+    void_cuts = []
+    if markers:
+        for v in extract_polys(solid_footprint.difference(walls_union)):
+            if (
+                0.1 < v.area <= 25.0
+                and any(v.contains(m) for m in markers)
+                and not any(v.contains(p) for p in lbl_pts)
+            ):
+                void_cuts.append(v)
     if void_cuts:
         solid_footprint = solid_footprint.difference(unary_union(void_cuts))
 
@@ -694,6 +577,7 @@ def build_3d_scene_from_geometry(
         int_opening_pct=int_opening_pct,
         cx=cx,
         cy=cy,
+        flats_per_floor=flats_per_floor,
     )
 
     sunk_all = toilet_floors + wash_floors + sitout_floors
@@ -755,6 +639,7 @@ def parse_pdf_to_3d(
     slab_thickness: float = 0.15,
     ext_opening_pct: float = 18.0,
     int_opening_pct: float = 12.0,
+    flats_per_floor: int = 0,
 ):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     page = doc[0]
@@ -894,6 +779,8 @@ def parse_pdf_to_3d(
         slab_thickness=slab_thickness,
         ext_opening_pct=ext_opening_pct,
         int_opening_pct=int_opening_pct,
+        void_markers=extract_void_markers_pdf(page, scale, page_w, page_h),
+        flats_per_floor=flats_per_floor,
     )
 
 
@@ -912,6 +799,7 @@ def parse_dxf_to_3d(
     slab_thickness: float = 0.15,
     ext_opening_pct: float = 18.0,
     int_opening_pct: float = 12.0,
+    flats_per_floor: int = 0,
 ):
     if ezdxf is None:
         raise ValueError("ezdxf is not installed. Run: pip install ezdxf")
@@ -937,7 +825,7 @@ def parse_dxf_to_3d(
 
         rcc_polygons, masonry_lines = [], []
         toilet_floors, wash_floors, sitout_floors = [], [], []
-        names, dims = [], []
+        names, dims, void_markers = [], [], []
 
         for e in msp:
             etype = e.dxftype()
@@ -950,6 +838,8 @@ def parse_dxf_to_3d(
                     continue
                 pos = e.dxf.insert
                 mx, my = pos.x * unit_scale, pos.y * unit_scale
+                if is_void_text(upper):
+                    void_markers.append((mx, my))
                 dim_str, rem = parse_dimension_text(upper)
                 if dim_str:
                     dims.append({"text": dim_str, "x": mx, "y": my, "used": False})
@@ -1017,6 +907,8 @@ def parse_dxf_to_3d(
             slab_thickness=slab_thickness,
             ext_opening_pct=ext_opening_pct,
             int_opening_pct=int_opening_pct,
+            void_markers=void_markers,
+            flats_per_floor=flats_per_floor,
         )
     finally:
         if os.path.exists(tmp_path):
@@ -1075,6 +967,7 @@ async def convert_file(
                 selected_walls, selected_sunk_05, selected_sunk_15, selected_sunk_20,
                 selected_windows, selected_doors,
                 slab_thickness, ext_opening_pct, int_opening_pct,
+                flats_per_floor=flats_per_floor,
             )
         else:
             glb_bytes, audit, room_labels, boq_report = parse_pdf_to_3d(
@@ -1083,11 +976,21 @@ async def convert_file(
                 selected_walls, selected_sunk_05, selected_sunk_15, selected_sunk_20,
                 selected_windows, selected_doors,
                 slab_thickness, ext_opening_pct, int_opening_pct,
+                flats_per_floor=flats_per_floor,
             )
         LATEST_GLB["bytes"] = glb_bytes
         LATEST_GLB["labels"] = room_labels
         LATEST_GLB["audit"] = audit
-        recalculate_boq_totals(boq_report, num_floors=num_floors, contingency_pct=contingency_pct, gst_pct=gst_pct, include_provisional=(include_provisional != 0), single_unit=(include_provisional == 2))
+        # BOQ mode: 0 = civil only, 1 = full floor turnkey, 2 = single flat, 3 = single flat on labelled-room carpet
+        recalculate_boq_totals(
+            boq_report,
+            num_floors=num_floors,
+            contingency_pct=contingency_pct,
+            gst_pct=gst_pct,
+            include_provisional=(include_provisional != 0),
+            single_unit=(include_provisional in (2, 3)),
+            use_labeled_carpet=(include_provisional == 3),
+        )
         boq_report["meta"]["project_name"] = os.path.splitext(file.filename or "Typical Floor")[0]
         LATEST_GLB["boq"] = boq_report
         return JSONResponse({
@@ -1474,11 +1377,14 @@ def index():
         <label>BOQ Estimate Mode</label>
         <select id="boqMode" onchange="if(typeof recalcBOQ==='function') recalcBOQ();">
           <option value="1" selected>Full Floor Plan (Turnkey: Civil + Doors/MEP)</option>
-                    <option value="1" selected>Full Floor Plan (Turnkey: Civil + Doors/MEP)</option>
           <option value="2">Single Flat / Unit (No Lifts, 50% Facade)</option>
           <option value="3">Single Flat (Labeled Rooms Carpet, No Lifts)</option>
           <option value="0">Civil &amp; Core Finishes Only</option>
         </select>
+      </div>
+      <div style="flex:0 0 95px;">
+        <label>Flats / Floor</label>
+        <input type="number" id="flatsPerFloor" value="0" min="0" step="1" title="0 = auto-detect from Kitchen/Living labels (falls back to 1)" />
       </div>
     </div>
     <div class="row">
@@ -2118,6 +2024,7 @@ def index():
     fd.append('contingency_pct', document.getElementById('contPct').value);
     fd.append('gst_pct', document.getElementById('gstPct').value);
     fd.append('include_provisional', document.getElementById('boqMode').value);
+    fd.append('flats_per_floor', document.getElementById('flatsPerFloor').value || '0');
     fd.append('selected_walls', walls.join('||'));
     fd.append('selected_windows', windows.join('||'));
     fd.append('selected_doors', doors.join('||'));

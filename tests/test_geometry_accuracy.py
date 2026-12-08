@@ -276,3 +276,34 @@ def test_find_wall_gaps_against_a_corner():
     walls = unary_union([sbox(0, 0, 0.15, 5), sbox(0, 5, 6, 5.15), sbox(1.05, 2.0, 4.0, 2.15)])   # gap 0.15..1.05 at y~2
     gaps = main.find_wall_gaps(walls)
     assert any(abs(g["w"] - 0.9) < 0.03 for g in gaps)
+
+
+def test_auto_interiors_furnish_rooms_without_touching_walls(tmp_path):
+    """Two rooms: a bedroom (3.0 x 3.6) and a toilet (1.5 x 2.4), with labels + printed sizes."""
+    from shapely.geometry import box as sbox
+    from shapely.affinity import rotate
+    def build(msp):
+        r = lambda x1, y1, x2, y2: msp.add_lwpolyline([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], close=True, dxfattribs={"layer": "WALLS"})
+        r(0, 0, 5000, 150); r(0, 3750, 5000, 3900); r(0, 150, 150, 3750); r(4850, 150, 5000, 3750)
+        r(3150, 150, 3300, 2600); r(3150, 3500, 3300, 3750)           # partition with a 0.9 m door gap
+        t = lambda s, x, y: msp.add_text(s, dxfattribs={"insert": (x, y), "height": 120})
+        t("BEDROOM", 1300, 2000); t("3000X3600", 1300, 1800); t("TOILET", 3800, 2000); t("1550X2400", 3800, 1800)
+    b = _dxf_bytes(build, tmp_path)
+    _, audit, labels, _ = main.parse_dxf_to_3d(b, 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", "")
+    kinds = [i["kind"] for i in audit["interiors"]]
+    assert "bed" in kinds and "wardrobe" in kinds
+    assert "wc" in kinds and "basin" in kinds
+    # no item may cut into a wall (rebuild walls from the file, in label-centred coords)
+    import ezdxf
+    doc = ezdxf.readfile(str(tmp_path / "plan.dxf"))
+    walls = unary_union([sbox(*[v / 1000 for v in (min(p[0] for p in e.get_points()), min(p[1] for p in e.get_points()),
+                                                   max(p[0] for p in e.get_points()), max(p[1] for p in e.get_points()))])
+                         for e in doc.modelspace().query("LWPOLYLINE")])
+    cx = (walls.bounds[0] + walls.bounds[2]) / 2; cy = (walls.bounds[1] + walls.bounds[3]) / 2
+    for it in audit["interiors"]:
+        if it["kind"] == "rug":
+            continue
+        fp = rotate(sbox(-it["w"] / 2, -it["d"] / 2, it["w"] / 2, it["d"] / 2), it["rot"], origin=(0, 0), use_radians=True)
+        from shapely.affinity import translate
+        fp = translate(fp, it["x"] + cx, it["y"] + cy)
+        assert walls.intersection(fp).area < 0.01, it

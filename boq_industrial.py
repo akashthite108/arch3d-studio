@@ -1,0 +1,851 @@
+import csv
+import io
+import math
+import re
+from datetime import datetime
+from shapely.geometry import Point, Polygon
+from shapely.ops import unary_union
+
+try:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+except ImportError:
+    openpyxl = None
+
+SQM_TO_SQFT = 10.7639104
+
+DIM_M_REGEX = re.compile(r"(\d+\.\d{1,3})\s*[xX×]\s*(\d+\.\d{1,3})")
+DIM_MM_REGEX = re.compile(r"\b(\d{4,5})\s*[xX×]\s*(\d{4,5})\b")
+DIM_FT_REGEX = re.compile(
+    r"(\d{1,2}\s*'\s*-?\s*\d{0,2}\s*\"?)\s*[xX×]\s*(\d{1,2}\s*'\s*-?\s*\d{0,2}\s*\"?)"
+)
+
+# Illustrative Pune supply+fix baseline rates (INR) — editable in UI & Excel
+DEFAULT_RATES = {
+    "RCC-01": 6800.0,    # M30 RMC Floor Slab Concrete (cu.m)
+    "RCC-02": 7200.0,    # M35 RMC Shear Walls & Columns (cu.m)
+    "RCC-03": 78000.0,   # Fe500D Reinforcement Steel (MT)
+    "RCC-04": 520.0,     # Shuttering / Formwork (sq.m)
+    "RCC-05": 11500.0,   # Drop Beams & Staircase Waist Slab Concrete+Steel Prov. (cu.m)
+    "MSN-01": 1150.0,    # AAC Blockwork Partitions 150mm w/ adhesive (sq.m)
+    "FLR-01": 1250.0,    # Main Vitrified Tile Flooring 600x1200 GVT (sq.m)
+    "FLR-02": 980.0,     # Anti-Skid Toilet Flooring (sq.m)
+    "FLR-03": 1020.0,    # Balcony / Sitout Anti-Skid Flooring (sq.m)
+    "FLR-04": 950.0,     # Dry Balcony / Wash / Service Slab Flooring (sq.m)
+    "FLR-05": 1100.0,    # Toilet Wall Dado Tiling up to 2.1m (sq.m)
+    "FLR-06": 260.0,     # Vitrified Tile Skirting 100mm (RMT)
+    "WTP-01": 650.0,     # Wet Area Waterproofing + 300mm turn-up (sq.m)
+    "FIN-01": 340.0,     # Internal Gypsum Plaster 12mm avg (sq.m)
+    "FIN-02": 240.0,     # Internal Putty (2 coats) + Premium Emulsion (sq.m)
+    "FIN-03": 180.0,     # Ceiling Putty + OBD Paint (sq.m)
+    "FIN-04": 580.0,     # External Sand-Faced Plaster + Weathercoat (sq.m)
+    # Doors, Windows, Railings & Granite Frames (Provisional)
+    "DRW-01": 28500.0,   # Main Entrance Veneer/Laminate Door w/ Smart Lock & Frame (Nos)
+    "DRW-02": 14500.0,   # Internal Flush Doors w/ Frame & Hardware (Nos)
+    "DRW-03": 9500.0,    # Toilet WPC/FRP Waterproof Doors w/ Granite Frame (Nos)
+    "DRW-04": 5800.0,    # UPVC / Powder-Coated Aluminium Windows & Sliders (sq.m)
+    "DRW-05": 4200.0,    # Balcony Toughened Glass / MS Railing (RMT)
+    "DRW-06": 750.0,     # Granite Window Sills & Door Jamb Frames (RMT)
+    # Kitchen Otta & Fixtures (Provisional)
+    "KIT-01": 48000.0,   # Granite Kitchen Otta, Dado, SS Sink & Hardware (Per Flat)
+    # MEP & Vertical Transport (Provisional)
+    "MEP-01": 240.0,     # Internal Electrical, Concealed Wiring, Switches & DB (sq.ft)
+    "MEP-02": 115000.0,  # Plumbing, CPVC/UPVC Piping, Sanitaryware & CP Fittings (Per Flat)
+    "MEP-03": 65.0,      # Firefighting, Sprinklers & Hydrant Riser Share (sq.ft)
+    "MEP-04": 450000.0,  # Passenger & Stretcher Lifts (Provisional Share / Floor)
+}
+
+
+def _extract_polys(geom):
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "Polygon":
+        return [geom]
+    if geom.geom_type == "MultiPolygon":
+        return list(geom.geoms)
+    return [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon"]
+
+
+def _safe_union(polys):
+    valid = [p.buffer(0) for p in (polys or []) if p is not None and not p.is_empty]
+    return unary_union(valid) if valid else Polygon()
+
+
+def _split_rcc_vs_masonry(walls_union, rcc_min_thick: float = 0.175):
+    if walls_union is None or walls_union.is_empty:
+        return Polygon(), Polygon()
+    half_t = rcc_min_thick / 2.0
+    rcc_core = walls_union.buffer(-half_t, join_style=2)
+    if rcc_core.is_empty:
+        return Polygon(), walls_union
+    rcc_geom = rcc_core.buffer(half_t + 0.005, join_style=2).intersection(walls_union)
+    masonry_geom = walls_union.difference(rcc_geom)
+    return rcc_geom, masonry_geom
+
+
+def _ft_str_to_m(s: str) -> float:
+    m = re.match(r"(\d{1,2})\s*'\s*-?\s*(\d{0,2})", s.strip())
+    if not m:
+        return 0.0
+    ft = float(m.group(1))
+    inch = float(m.group(2)) if m.group(2) else 0.0
+    return (ft + inch / 12.0) * 0.3048
+
+
+def _parse_single_dim_m(dim_text: str):
+    if not dim_text:
+        return None
+    m_m = DIM_M_REGEX.search(dim_text)
+    if m_m:
+        return float(m_m.group(1)), float(m_m.group(2))
+    m_mm = DIM_MM_REGEX.search(dim_text)
+    if m_mm:
+        return float(m_mm.group(1)) / 1000.0, float(m_mm.group(2)) / 1000.0
+    m_ft = DIM_FT_REGEX.search(dim_text)
+    if m_ft:
+        return _ft_str_to_m(m_ft.group(1)), _ft_str_to_m(m_ft.group(2))
+    return None
+
+
+def _parse_label_areas(room_labels):
+    total_sqm, matched = 0.0, 0
+    labels = room_labels or []
+    for lbl in labels:
+        dims = _parse_single_dim_m(str(lbl.get("dim", "") or ""))
+        if dims:
+            total_sqm += dims[0] * dims[1]
+            matched += 1
+    return round(total_sqm, 2), matched, len(labels)
+
+
+def _estimate_flats_from_labels(room_labels) -> int:
+    kitchens = sum(1 for l in (room_labels or []) if "KITCHEN" in str(l.get("name", "")).upper())
+    livings = sum(1 for l in (room_labels or []) if "LIVING" in str(l.get("name", "")).upper())
+    est = max(kitchens, livings)
+    return est if est >= 1 else 4
+
+
+def compute_industrial_boq(
+    walls_union,
+    solid_footprint,
+    toilet_floors=None,
+    sitout_floors=None,
+    wash_floors=None,
+    room_labels=None,
+    floor_height: float = 3.00,
+    slab_thickness: float = 0.15,
+    dado_height: float = 2.10,
+    ext_opening_pct: float = 18.0,
+    int_opening_pct: float = 12.0,
+    rcc_min_thick: float = 0.175,
+    cx: float = 0.0,
+    cy: float = 0.0,
+    num_floors: int = 1,
+    contingency_pct: float = 3.0,
+    gst_pct: float = 18.0,
+    rates_override=None,
+    project_name: str = "Architectural Typical Floor",
+    include_provisional: bool = True,
+    flats_per_floor: int = 0,
+):
+    toilet_floors = toilet_floors or []
+    sitout_floors = sitout_floors or []
+    wash_floors = wash_floors or []
+    room_labels = room_labels or []
+    num_floors = max(1, int(num_floors))
+    flats_n = int(flats_per_floor) if flats_per_floor and int(flats_per_floor) > 0 else _estimate_flats_from_labels(room_labels)
+
+    rates = dict(DEFAULT_RATES)
+    if rates_override:
+        for k, v in rates_override.items():
+            try:
+                rates[k] = float(v)
+            except Exception:
+                pass
+
+    clear_height = max(floor_height - slab_thickness, 2.10)
+    ext_factor = max(0.0, 1.0 - (ext_opening_pct / 100.0))
+    int_factor = max(0.0, 1.0 - (int_opening_pct / 100.0))
+
+    # 1. Footprint & Flooring Breakdown
+    gross_slab_sqm = solid_footprint.area if solid_footprint and not solid_footprint.is_empty else 0.0
+    gross_slab_sqft = gross_slab_sqm * SQM_TO_SQFT
+    walls_in_slab = walls_union.intersection(solid_footprint) if (walls_union and not walls_union.is_empty) else Polygon()
+    wall_footprint_sqm = walls_in_slab.area
+    net_floor_geom = solid_footprint.difference(walls_union) if (solid_footprint and not solid_footprint.is_empty) else Polygon()
+    net_carpet_sqm = net_floor_geom.area
+
+    toilet_u = _safe_union(toilet_floors).intersection(net_floor_geom)
+    sitout_u = _safe_union(sitout_floors).intersection(net_floor_geom)
+    wash_u = _safe_union(wash_floors).intersection(net_floor_geom)
+
+    # Label-driven fallback when PDF has no sunk-slab fills
+    room_cells = [p for p in _extract_polys(solid_footprint.difference(walls_union.buffer(0.08))) if 0.8 <= p.area <= 28.0]
+    fb_toilet_sqm, fb_toilet_perim, toilet_count = 0.0, 0.0, 0
+    fb_sitout_sqm, balcony_count = 0.0, 0
+    fb_wash_sqm, fb_wash_perim = 0.0, 0.0
+    bed_count = 0
+
+    for lbl in room_labels:
+        nm = str(lbl.get("name", "")).upper()
+        pt = Point(lbl["x"] + cx, lbl["y"] + cy)
+        cell = next((c for c in room_cells if c.contains(pt)), None)
+        dims = _parse_single_dim_m(str(lbl.get("dim", "") or ""))
+        area_est = cell.area if cell is not None else (dims[0] * dims[1] if dims else 0.0)
+        perim_est = cell.length if cell is not None else (2.0 * (dims[0] + dims[1]) if dims else 0.0)
+        if "BEDROOM" in nm:
+            bed_count += 1
+        if any(k in nm for k in ("TOILET", "BATH", "WC")):
+            toilet_count += 1
+            if toilet_u.is_empty:
+                fb_toilet_sqm += area_est if area_est > 0 else 3.2
+                fb_toilet_perim += perim_est if perim_est > 0 else 7.2
+        elif any(k in nm for k in ("DRY BALCONY", "WASH", "UTILITY", "SERVICE SLAB")):
+            if wash_u.is_empty:
+                fb_wash_sqm += area_est if area_est > 0 else 3.5
+                fb_wash_perim += perim_est if perim_est > 0 else 7.5
+        elif any(k in nm for k in ("BALCONY", "SITOUT", "TERRACE", "VERANDAH")):
+            balcony_count += 1
+            if sitout_u.is_empty:
+                fb_sitout_sqm += area_est if area_est > 0 else 5.0
+
+    toilet_sqm = toilet_u.area if not toilet_u.is_empty else fb_toilet_sqm
+    sitout_sqm = sitout_u.area if not sitout_u.is_empty else fb_sitout_sqm
+    wash_sqm = wash_u.area if not wash_u.is_empty else fb_wash_sqm
+    wet_total_sqm = toilet_sqm + sitout_sqm + wash_sqm
+    main_vitrified_sqm = max(0.0, net_carpet_sqm - wet_total_sqm)
+
+    # 2. Structural RCC vs. AAC Partition Masonry
+    rcc_geom, masonry_geom = _split_rcc_vs_masonry(walls_in_slab, rcc_min_thick=rcc_min_thick)
+    rcc_wall_cum = rcc_geom.area * floor_height * ext_factor
+    rcc_slab_cum = gross_slab_sqm * slab_thickness
+    beams_stair_cum = rcc_slab_cum * 0.15  # Provisional 15% for drop beams & staircase waist slab
+
+    rebar_net_mt = (rcc_slab_cum * 0.095) + (rcc_wall_cum * 0.140)
+    shuttering_sqm = gross_slab_sqm + (rcc_geom.length * floor_height * ext_factor)
+
+    masonry_area_sqm = (masonry_geom.length / 2.0) * clear_height * int_factor
+    masonry_vol_cum = masonry_geom.area * clear_height * int_factor
+
+    # 3. External vs. Internal Wall Faces
+    total_wall_face_m = walls_in_slab.length
+    ext_boundary_band = solid_footprint.boundary.buffer(0.65)
+    ext_wall_face_m = walls_in_slab.boundary.intersection(ext_boundary_band).length
+    int_wall_face_m = max(0.0, total_wall_face_m - ext_wall_face_m)
+
+    # 4. Wet Area Dado, Waterproofing & Skirting
+    toilet_perim_m = toilet_u.length if not toilet_u.is_empty else fb_toilet_perim
+    toilet_dado_sqm = max(0.0, toilet_perim_m * dado_height * 0.88)
+    wet_perim_m = toilet_perim_m + (wash_u.length if not wash_u.is_empty else fb_wash_perim)
+    waterproofing_sqm = wet_total_sqm + (wet_perim_m * 0.30)
+    skirting_rmt = max(0.0, (int_wall_face_m - toilet_perim_m) * int_factor)
+
+    # 5. Plaster & Painting
+    int_plaster_sqm = max(0.0, (int_wall_face_m * clear_height * int_factor) - toilet_dado_sqm)
+    ext_plaster_sqm = ext_wall_face_m * floor_height * ext_factor
+    ceiling_paint_sqm = net_carpet_sqm
+
+    # 6. Provisional Doors, Windows, Railings, Kitchen & MEP quantities
+    n_main_doors = flats_n
+    n_int_doors = max(bed_count, flats_n * 2)
+    n_toilet_doors = max(toilet_count, flats_n * 2)
+    win_slider_sqm = ext_wall_face_m * floor_height * (ext_opening_pct / 100.0)
+    railing_rmt = max(balcony_count * 3.5, flats_n * 4.0)
+    granite_frame_rmt = (n_toilet_doors * 5.2) + (win_slider_sqm * 1.4)
+
+    parsed_text_sqm, dims_matched, dims_total = _parse_label_areas(room_labels)
+    # Keep labeled-room carpet area available for single-flat layouts that include external passages/shafts
+    labeled_carpet_sqm = parsed_text_sqm if parsed_text_sqm > 0 else net_carpet_sqm
+
+    # Core Civil & Finishes Items (always active)
+    raw_items = [
+        ("RCC-01", "Structure (RCC)", "RCC Floor Slab Concrete (M30 RMC, pumped & vibrated)", "CAD Measured", "cu.m", rcc_slab_cum, 3.0, False),
+        ("RCC-02", "Structure (RCC)", f"RCC Shear Walls & Columns (>= {int(rcc_min_thick*1000)}mm, M35 RMC)", "CAD Measured", "cu.m", rcc_wall_cum, 3.0, False),
+        ("RCC-03", "Structure (RCC)", "Reinforcement Steel Fe500D (95 kg/m³ slab, 140 kg/m³ walls)", "Thumb-Rule", "MT", rebar_net_mt, 4.0, False),
+        ("RCC-04", "Structure (RCC)", "Centering & Shuttering (Slab Soffit + RCC Wall Faces)", "CAD Measured", "sq.m", shuttering_sqm, 2.0, False),
+        ("RCC-05", "Structure (RCC)", "Drop Beams & Staircase Waist Slab Allowance (15% of slab, incl. steel)", "Provisional", "cu.m", beams_stair_cum, 3.0, True),
+        ("MSN-01", "Masonry", f"AAC Blockwork Partitions (< {int(rcc_min_thick*1000)}mm, w/ block adhesive)", "CAD Measured", "sq.m", masonry_area_sqm, 5.0, False),
+        ("FLR-01", "Flooring", "Main Vitrified Tile Flooring (600×1200 GVT, Living/Bed/Kitchen/Lobby)", "CAD Measured", "sq.m", main_vitrified_sqm, 7.0, False),
+        ("FLR-02", "Flooring", "Anti-Skid Ceramic Toilet Flooring (300×300mm)", "CAD Measured", "sq.m", toilet_sqm, 8.0, False),
+        ("FLR-03", "Flooring", "Balcony / Sitout Anti-Skid Flooring", "CAD Measured", "sq.m", sitout_sqm, 7.0, False),
+        ("FLR-04", "Flooring", "Dry Balcony / Wash / Service Slab Flooring", "CAD Measured", "sq.m", wash_sqm, 8.0, False),
+        ("FLR-05", "Flooring", f"Toilet Wall Dado Tiling (300×600mm, up to {dado_height:.1f}m)", "CAD Measured", "sq.m", toilet_dado_sqm, 10.0, False),
+        ("FLR-06", "Flooring", "Vitrified Tile Skirting (100mm high)", "CAD Measured", "RMT", skirting_rmt, 7.0, False),
+        ("WTP-01", "Waterproofing", "Wet Area Waterproofing (2-coat chemical + 300mm vertical turn-up)", "CAD Measured", "sq.m", waterproofing_sqm, 5.0, False),
+        ("FIN-01", "Finishes", "Internal Gypsum Plaster (12mm avg, net of dado & openings)", "CAD Measured", "sq.m", int_plaster_sqm, 5.0, False),
+        ("FIN-02", "Finishes", "Internal Wall Putty (2 coats) + Primer + Emulsion Paint", "CAD Measured", "sq.m", int_plaster_sqm, 5.0, False),
+        ("FIN-03", "Finishes", "Ceiling Putty + Primer + OBD Paint", "CAD Measured", "sq.m", ceiling_paint_sqm, 5.0, False),
+        ("FIN-04", "Finishes", "External Sand-Faced Plaster + Acrylic Weathercoat Paint", "CAD Measured", "sq.m", ext_plaster_sqm, 5.0, False),
+        # Provisional Turnkey Additions
+        ("DRW-01", "Doors & Windows", f"Main Entrance Doors w/ Veneer, Frame & Hardware ({flats_n} flats/flr)", "Provisional", "Nos", n_main_doors, 0.0, True),
+        ("DRW-02", "Doors & Windows", "Internal Bedroom Flush Doors w/ Frame & Hardware", "Provisional", "Nos", n_int_doors, 0.0, True),
+        ("DRW-03", "Doors & Windows", "Toilet WPC/FRP Waterproof Doors w/ Granite Frame", "Provisional", "Nos", n_toilet_doors, 0.0, True),
+        ("DRW-04", "Doors & Windows", f"UPVC / Aluminium Sliding Doors & Windows ({ext_opening_pct:.0f}% ext. openings)", "Provisional", "sq.m", win_slider_sqm, 3.0, True),
+        ("DRW-05", "Doors & Windows", "Balcony Toughened Glass / MS Safety Railings", "Provisional", "RMT", railing_rmt, 2.0, True),
+        ("DRW-06", "Doors & Windows", "Granite Window Sills & Door Jamb Frames", "Provisional", "RMT", granite_frame_rmt, 5.0, True),
+        ("KIT-01", "Kitchen & Fixtures", "Granite Kitchen Otta, Dado, SS Sink & Hardware", "Provisional", "Flat", flats_n, 0.0, True),
+        ("MEP-01", "MEP & Lifts (Prov.)", "Internal Electrical, Concealed Wiring, Switches & DB Allowance", "Provisional", "sq.ft", gross_slab_sqft, 0.0, True),
+        ("MEP-02", "MEP & Lifts (Prov.)", "Plumbing, CPVC/UPVC Piping, Sanitaryware & CP Fittings Allowance", "Provisional", "Flat", flats_n, 0.0, True),
+        ("MEP-03", "MEP & Lifts (Prov.)", "Firefighting, Sprinklers & Hydrant Riser Share Allowance", "Provisional", "sq.ft", gross_slab_sqft, 0.0, True),
+        ("MEP-04", "MEP & Lifts (Prov.)", "Passenger & Stretcher Lifts (Provisional Share per Floor)", "Provisional", "Floor", 1.0, 0.0, True),
+    ]
+
+    items = []
+    qty_map = {}
+    for code, cat, desc, basis, unit, net_q, wast, is_prov in raw_items:
+        net_q = round(net_q, 2)
+        proc_q = round(net_q * (1.0 + wast / 100.0), 2)
+        qty_map[code] = proc_q
+        items.append({
+            "code": code,
+            "category": cat,
+            "item": desc,
+            "basis": basis,
+            "unit": unit,
+            "net_qty": net_q,
+            "base_net_qty": net_q,
+            "wastage_pct": wast,
+            "procure_qty": proc_q,
+            "total_qty": round(proc_q * num_floors, 2),
+            "rate": float(rates.get(code, 0.0)),
+            "is_provisional": is_prov,
+            "active": True if (not is_prov or include_provisional) else False,
+            "amount_1_flr": 0.0,
+            "amount_total": 0.0,
+        })
+
+    aac_vol_proc = round(masonry_vol_cum * 1.05, 2)
+    materials_raw = [
+        ("Ready-Mix Concrete (M30/M35 RMC — Slab & Shear Walls)", "cu.m", round(qty_map["RCC-01"] + qty_map["RCC-02"], 2)),
+        ("Reinforcement Steel (Fe500D — Thumb-Rule)", "MT", qty_map["RCC-03"]),
+        ("AAC Blocks (600×200×150mm)", "Nos", math.ceil(aac_vol_proc / 0.018) if aac_vol_proc > 0 else 0),
+        ("AAC Block Jointing Adhesive (40kg Bags)", "Bags", math.ceil(qty_map["MSN-01"] / 12.0) if qty_map["MSN-01"] > 0 else 0),
+        ("Vitrified Floor Tiles 600×1200 (Boxes @ 1.44 m²)", "Boxes", math.ceil(qty_map["FLR-01"] / 1.44)),
+        ("Anti-Skid Floor Tiles 300×300 (Boxes @ 0.90 m²)", "Boxes", math.ceil((qty_map["FLR-02"] + qty_map["FLR-03"] + qty_map["FLR-04"]) / 0.90)),
+        ("Wall Dado Tiles 300×600 (Boxes @ 1.08 m²)", "Boxes", math.ceil(qty_map["FLR-05"] / 1.08)),
+        ("OPC/PPC Cement (50kg Bags — Ext Plaster & Bedding)", "Bags", math.ceil(qty_map["FIN-04"] * 0.18 + (qty_map["FLR-01"] + qty_map["FLR-02"] + qty_map["FLR-03"] + qty_map["FLR-04"]) * 0.22)),
+        ("Gypsum Plaster (25kg Bags @ 2.2 m²/bag)", "Bags", math.ceil(qty_map["FIN-01"] / 2.2)),
+        ("Wall Putty (40kg Bags @ 22 m²/bag)", "Bags", math.ceil((qty_map["FIN-02"] + qty_map["FIN-03"]) / 22.0)),
+        ("Interior Emulsion & Ceiling Paint (2 Coats)", "Liters", math.ceil((qty_map["FIN-02"] + qty_map["FIN-03"]) / 6.5)),
+        ("Exterior Weathercoat Paint (2 Coats)", "Liters", math.ceil(qty_map["FIN-04"] / 5.5)),
+    ]
+    materials = [
+        {"material": m, "unit": u, "qty_1_flr": q, "qty_total": round(q * num_floors, 2)}
+        for m, u, q in materials_raw
+    ]
+
+    return recalculate_boq_totals(
+        {
+            "meta": {
+                "project_name": project_name,
+                "generated_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
+            },
+            "summary": {
+                "gross_slab_sqm": round(gross_slab_sqm, 2),
+                "gross_slab_sqft": round(gross_slab_sqft, 1),
+                "net_carpet_sqm": round(net_carpet_sqm, 2),
+                "net_carpet_sqft": round(net_carpet_sqm * SQM_TO_SQFT, 1),
+                "wall_footprint_sqm": round(wall_footprint_sqm, 2),
+                "parsed_cad_text_sqm": parsed_text_sqm,
+                "dims_matched": dims_matched,
+                "dims_total": dims_total,
+                "num_floors": num_floors,
+                "flats_per_floor": flats_n,
+                "detected_flats": flats_n,
+                "include_provisional": bool(include_provisional),
+                "single_unit": False,
+                "use_labeled_carpet": False,
+                "labeled_carpet_sqm": round(labeled_carpet_sqm, 2),
+                "contingency_pct": float(contingency_pct),
+                "gst_pct": float(gst_pct),
+                "assumptions": {
+                    "floor_height_m": floor_height,
+                    "slab_thickness_m": slab_thickness,
+                    "clear_height_m": round(clear_height, 2),
+                    "ext_opening_deduction_pct": ext_opening_pct,
+                    "int_opening_deduction_pct": int_opening_pct,
+                },
+            },
+            "items": items,
+            "materials": materials,
+        }
+    )
+
+
+def _build_scope_notes(include_provisional: bool, single_unit: bool = False):
+    if single_unit:
+        return {
+            "inclusions": [
+                "Single-unit RCC slab/walls, AAC partitions, flooring, toilet dado, skirting, waterproofing & internal plaster/paint (CAD Measured).",
+                "Provisional allowances for 1 main door, internal/toilet doors, kitchen otta, electrical & plumbing (locked to 1 flat).",
+                "External plaster & UPVC windows adjusted to 50% exposed facade (accounting for shared party/corridor walls).",
+            ],
+            "exclusions": [
+                "Vertical transport (lifts), common lobbies, corridors & staircases.",
+                "Substructure (piling/foundation), podium/basement parking, refuge floors, OHT/LMR & terrace waterproofing.",
+                "External site development, STP/WTP, DG sets, solar, approvals & consultant fees.",
+            ],
+        }
+    if include_provisional:
+        inclusions = [
+            "Typical-floor RCC slab, shear walls, columns, shuttering & thumb-rule Fe500D rebar.",
+            "AAC blockwork partitions, vitrified/anti-skid flooring, dado, skirting, waterproofing, plaster & painting (CAD Measured).",
+            "Provisional allowances for drop beams/staircases, doors, windows, balcony railings, granite frames, kitchen otta, MEP & lifts.",
+        ]
+        exclusions = [
+            "Substructure: excavation, piling, footings, plinth beams & underground water tanks.",
+            "Non-typical floors: basement/podium parking, ground entrance lobby, refuge floors, OHT, LMR & terrace waterproofing.",
+            "External site development, STP/WTP, DG sets, solar, approvals/liasoning & architect/consultant fees.",
+        ]
+    else:
+        inclusions = [
+            "Typical-floor RCC slab, shear walls, columns, shuttering & thumb-rule Fe500D rebar.",
+            "AAC blockwork partitions, vitrified/anti-skid flooring, toilet dado, skirting, wet-area waterproofing, internal/external plaster & paint.",
+        ]
+        exclusions = [
+            "Doors, windows, sliders, balcony railings, granite frames & kitchen otta/fixtures (toggle Turnkey Mode to include).",
+            "MEP & Vertical Transport: electrical, plumbing, sanitaryware/CP fittings, firefighting & lifts.",
+            "Substructure (piling/foundation), drop beams/staircases, podium/basement parking, refuge floors, lobby, OHT/LMR & terrace.",
+        ]
+    return {"inclusions": inclusions, "exclusions": exclusions}
+
+
+def recalculate_boq_totals(
+    boq_data: dict,
+    rates_override=None,
+    num_floors=None,
+    contingency_pct=None,
+    gst_pct=None,
+    include_provisional=None,
+    single_unit=None,
+    use_labeled_carpet=None,
+):
+    s = boq_data["summary"]
+    if num_floors is not None:
+        s["num_floors"] = max(1, int(num_floors))
+    if contingency_pct is not None:
+        s["contingency_pct"] = float(contingency_pct)
+    if gst_pct is not None:
+        s["gst_pct"] = float(gst_pct)
+    if include_provisional is not None:
+        s["include_provisional"] = bool(include_provisional)
+    if single_unit is not None:
+        s["single_unit"] = bool(single_unit)
+    if use_labeled_carpet is not None:
+        s["use_labeled_carpet"] = bool(use_labeled_carpet)
+
+    n = s["num_floors"]
+    cont_p = s["contingency_pct"]
+    gst_p = s["gst_pct"]
+    inc_prov = s.get("include_provisional", True)
+    is_single = s.get("single_unit", False)
+    use_lbl = bool(is_single and s.get("use_labeled_carpet", False) and s.get("labeled_carpet_sqm", 0.0) > 0)
+
+    eff_net_sqm = s["labeled_carpet_sqm"] if use_lbl else s["net_carpet_sqm"]
+    eff_net_sqft = round(eff_net_sqm * SQM_TO_SQFT, 1)
+    s["active_net_carpet_sqm"] = round(eff_net_sqm, 2)
+    s["active_net_carpet_sqft"] = eff_net_sqft
+
+    s["flats_per_floor"] = 1 if is_single else s.get("detected_flats", s.get("flats_per_floor", 1))
+    if is_single:
+        s["mode_label"] = "Single Flat / Unit Turnkey Estimate (50% Exposed Facade, Excl. Lifts)"
+    elif inc_prov:
+        s["mode_label"] = "Full Turnkey Typical-Floor Estimate (Civil + Provisional MEP/Doors)"
+    else:
+        s["mode_label"] = "Typical-Floor Civil & Core Finishes Only"
+    s["scope"] = _build_scope_notes(inc_prov, single_unit=is_single)
+
+    trade_totals = {}
+    direct_1 = 0.0
+    for it in boq_data["items"]:
+        if rates_override and it["code"] in rates_override:
+            it["rate"] = float(rates_override[it["code"]])
+        base_q = it.get("base_net_qty", it["net_qty"])
+        if is_single:
+            if it["code"] in ("DRW-01", "KIT-01", "MEP-02"):
+                it["net_qty"] = 1.0
+            elif it["code"] in ("FIN-04", "DRW-04"):
+                it["net_qty"] = round(base_q * 0.50, 2)
+            elif use_lbl and it["code"] == "FIN-03":
+                it["net_qty"] = round(eff_net_sqm, 2)
+            elif use_lbl and it["code"] == "FLR-01":
+                wet_items_sqm = sum(
+                    x["net_qty"] for x in boq_data["items"] if x["code"] in ("FLR-02", "FLR-03", "FLR-04")
+                )
+                it["net_qty"] = round(max(0.0, eff_net_sqm - wet_items_sqm), 2)
+            else:
+                it["net_qty"] = base_q
+            it["active"] = False if it["code"] == "MEP-04" else True
+        else:
+            it["net_qty"] = base_q
+            it["active"] = True if (not it.get("is_provisional") or inc_prov) else False
+        it["procure_qty"] = round(it["net_qty"] * (1.0 + it["wastage_pct"] / 100.0), 2)
+        it["total_qty"] = round(it["procure_qty"] * n, 2)
+        if it["active"]:
+            it["amount_1_flr"] = round(it["procure_qty"] * it["rate"], 2)
+            it["amount_total"] = round(it["total_qty"] * it["rate"], 2)
+            direct_1 += it["amount_1_flr"]
+            cat = it["category"]
+            trade_totals[cat] = round(trade_totals.get(cat, 0.0) + it["amount_1_flr"], 2)
+        else:
+            it["amount_1_flr"] = 0.0
+            it["amount_total"] = 0.0
+
+    for mat in boq_data.get("materials", []):
+        mat["qty_total"] = round(mat["qty_1_flr"] * n, 2)
+
+    cont_1 = round(direct_1 * cont_p / 100.0, 2)
+    sub_1 = round(direct_1 + cont_1, 2)
+    gst_1 = round(sub_1 * gst_p / 100.0, 2)
+    grand_1 = round(sub_1 + gst_1, 2)
+    grand_all = round(grand_1 * n, 2)
+    cost_sqft = round(grand_1 / s["gross_slab_sqft"], 2) if s["gross_slab_sqft"] > 0 else 0.0
+
+    s["financials"] = {
+        "direct_cost_1_flr": round(direct_1, 2),
+        "contingency_1_flr": cont_1,
+        "gst_1_flr": gst_1,
+        "grand_total_1_flr": grand_1,
+        "grand_total_tower": grand_all,
+        "cost_per_sqft_gross": cost_sqft,
+        "trade_breakdown_1_flr": trade_totals,
+    }
+    return boq_data
+
+
+def boq_to_csv_bytes(boq_data: dict) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    s = boq_data["summary"]
+    f = s["financials"]
+    w.writerow(["ARCH3D STUDIO - INDUSTRIAL BOQ & COST ESTIMATION REPORT"])
+    w.writerow(["Estimate Scope", s["mode_label"], "Flats/Floor", s["flats_per_floor"], "Typical Floors", s["num_floors"]])
+    w.writerow(["Gross Slab Area (sq.m)", s["gross_slab_sqm"], "Gross Slab Area (sq.ft)", s["gross_slab_sqft"], "Cost/sq.ft (Gross, INR)", f["cost_per_sqft_gross"]])
+    w.writerow(["1-Floor Grand Total (INR)", f["grand_total_1_flr"], f"Tower Total ({s['num_floors']} Flrs, INR)", f["grand_total_tower"], "Contingency / GST", f"{s['contingency_pct']}% / {s['gst_pct']}%"])
+    w.writerow([])
+    w.writerow(["Code", "Category", "BOQ Line Item", "Basis", "Unit", "Net Qty (1 Flr)", "Wastage %", "Procure Qty (1 Flr)", f"Total Qty ({s['num_floors']} Flrs)", "Rate (INR)", "Amount 1 Flr (INR)", "Total Amount (INR)"])
+    for r in boq_data["items"]:
+        if not r.get("active", True):
+            continue
+        w.writerow([r["code"], r["category"], r["item"], r["basis"], r["unit"], r["net_qty"], r["wastage_pct"], r["procure_qty"], r["total_qty"], r["rate"], r["amount_1_flr"], r["amount_total"]])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def boq_to_xlsx_bytes(boq_data: dict) -> bytes:
+    if openpyxl is None:
+        raise RuntimeError("openpyxl is not installed. Run: .venv\\Scripts\\pip.exe install openpyxl")
+
+    wb = openpyxl.Workbook()
+    s = boq_data["summary"]
+    a = s["assumptions"]
+    active_items = [it for it in boq_data["items"] if it.get("active", True)]
+
+    navy_fill = PatternFill("solid", fgColor="1E293B")
+    slate_fill = PatternFill("solid", fgColor="334155")
+    zebra_fill = PatternFill("solid", fgColor="F8FAFC")
+    accent_fill = PatternFill("solid", fgColor="E0F2FE")
+    total_fill = PatternFill("solid", fgColor="DCFCE7")
+    warn_fill = PatternFill("solid", fgColor="FEF3C7")
+    thin = Side(border_style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    h_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    t_font = Font(name="Calibri", size=14, bold=True, color="0F172A")
+    b_font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    r_font = Font(name="Calibri", size=10, color="1E293B")
+    inr_fmt = '₹#,##0'
+    qty_fmt = '#,##0.00'
+
+    # ---- Sheet 1: Executive Summary ----
+    ws1 = wb.active
+    ws1.title = "Executive Summary"
+    ws1["A1"] = "ARCH3D STUDIO — INDUSTRIAL BOQ & COST SUMMARY"
+    ws1["A1"].font = t_font
+    ws1["A2"] = f"Project: {boq_data['meta']['project_name']}  |  Scope: {s['mode_label']}  |  Generated: {boq_data['meta']['generated_at']}"
+    ws1["A2"].font = Font(name="Calibri", size=10, italic=True, color="475569")
+
+    params = [
+        ("Typical Floors (Editable)", s["num_floors"], "#,##0"),
+        ("Gross Slab Area / Floor (sq.ft)", s["gross_slab_sqft"], qty_fmt),
+        ("Net Clear Floor Area / Floor (sq.ft)", s["net_carpet_sqft"], qty_fmt),
+        ("Contingency (%)", s["contingency_pct"], "0.0"),
+        ("GST (%)", s["gst_pct"], "0.0"),
+        ("Flats / Floor & Floor Height", f"{s['flats_per_floor']} flats  |  {a['floor_height_m']}m (clear {a['clear_height_m']}m)", "@"),
+        ("CAD Dimension Audit Coverage", f"{s['parsed_cad_text_sqm']} m² ({s['dims_matched']}/{s['dims_total']} rooms)", "@"),
+    ]
+    ws1["A4"], ws1["C4"] = "Project Parameter", "Value"
+    for col in ("A", "B", "C"):
+        ws1[f"{col}4"].fill = navy_fill
+        ws1[f"{col}4"].font = h_font
+    for idx, (lbl, val, fmt) in enumerate(params, start=5):
+        ws1[f"A{idx}"] = lbl
+        ws1[f"A{idx}"].font = b_font
+        ws1[f"C{idx}"] = val
+        ws1[f"C{idx}"].number_format = fmt
+        if idx in (5, 8, 9):
+            ws1[f"C{idx}"].fill = accent_fill
+            ws1[f"C{idx}"].font = b_font
+        for col in ("A", "B", "C"):
+            ws1[f"{col}{idx}"].border = border
+
+    # ---- Sheet 2: Detailed BOQ (IS-1200) ----
+    ws2 = wb.create_sheet("Detailed BOQ (IS-1200)")
+    ws2["A1"] = f"DETAILED BILL OF QUANTITIES — {s['mode_label'].upper()}"
+    ws2["A1"].font = t_font
+    ws2["A2"] = "Edit Rates (Col J) or Floors ('Executive Summary'!C5) — all totals recalculate automatically."
+    ws2["A2"].font = Font(name="Calibri", size=10, italic=True, color="475569")
+
+    headers2 = [
+        "Code", "Category", "BOQ Line Item & Specification", "Basis", "Unit",
+        "Net Qty (1 Flr)", "Wastage %", "Procure Qty (1 Flr)", "Total Qty (Tower)",
+        "Rate (INR)", "Amount 1 Flr (INR)", "Total Amount (INR)"
+    ]
+    for ci, h in enumerate(headers2, start=1):
+        cell = ws2.cell(row=4, column=ci, value=h)
+        cell.fill = navy_fill
+        cell.font = h_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    start_r = 5
+    for idx, it in enumerate(active_items):
+        r = start_r + idx
+        vals = [
+            it["code"], it["category"], it["item"], it["basis"], it["unit"],
+            it["net_qty"], it["wastage_pct"],
+            f"=ROUND(F{r}*(1+G{r}/100),2)",
+            f"=ROUND(H{r}*'Executive Summary'!$C$5,2)",
+            it["rate"],
+            f"=ROUND(H{r}*J{r},2)",
+            f"=ROUND(I{r}*J{r},2)",
+        ]
+        for ci, v in enumerate(vals, start=1):
+            c = ws2.cell(row=r, column=ci, value=v)
+            c.font = r_font
+            c.border = border
+            if idx % 2 == 1:
+                c.fill = zebra_fill
+            if ci == 4 and v in ("Thumb-Rule", "Provisional"):
+                c.fill = warn_fill
+            if ci in (6, 8, 9):
+                c.number_format = qty_fmt
+            elif ci == 7:
+                c.number_format = "0.0"
+            elif ci in (10, 11, 12):
+                c.number_format = inr_fmt
+            if ci == 10:
+                c.fill = accent_fill
+                c.font = b_font
+    last_r = start_r + len(active_items) - 1
+    tot_r = last_r + 1
+    ws2[f"C{tot_r}"] = "DIRECT CONSTRUCTION COST SUBTOTAL"
+    ws2[f"C{tot_r}"].font = b_font
+    ws2[f"K{tot_r}"] = f"=SUM(K{start_r}:K{last_r})"
+    ws2[f"L{tot_r}"] = f"=SUM(L{start_r}:L{last_r})"
+    for ci in range(1, 13):
+        c = ws2.cell(row=tot_r, column=ci)
+        c.fill = total_fill
+        c.font = b_font
+        c.border = border
+    ws2[f"K{tot_r}"].number_format = inr_fmt
+    ws2[f"L{tot_r}"].number_format = inr_fmt
+    ws2.freeze_panes = "A5"
+    ws2.auto_filter.ref = f"A4:L{last_r}"
+
+    # Trade-wise Summary Table on Sheet 1
+    ws1["A14"] = "Trade / Category"
+    ws1["B14"] = "1-Floor Cost (INR)"
+    ws1["C14"] = "Tower Cost (INR)"
+    ws1["D14"] = "% Share"
+    for col in ("A", "B", "C", "D"):
+        ws1[f"{col}14"].fill = slate_fill
+        ws1[f"{col}14"].font = h_font
+
+    trades = []
+    for it in active_items:
+        if it["category"] not in trades:
+            trades.append(it["category"])
+
+    tr_start = 15
+    for i, tr in enumerate(trades):
+        r = tr_start + i
+        ws1[f"A{r}"] = tr
+        ws1[f"B{r}"] = f"=SUMIF('Detailed BOQ (IS-1200)'!$B$5:$B${last_r}, A{r}, 'Detailed BOQ (IS-1200)'!$K$5:$K${last_r})"
+        ws1[f"C{r}"] = f"=SUMIF('Detailed BOQ (IS-1200)'!$B$5:$B${last_r}, A{r}, 'Detailed BOQ (IS-1200)'!$L$5:$L${last_r})"
+        ws1[f"B{r}"].number_format = inr_fmt
+        ws1[f"C{r}"].number_format = inr_fmt
+        ws1[f"D{r}"].number_format = "0.0%"
+        for col in ("A", "B", "C", "D"):
+            ws1[f"{col}{r}"].border = border
+    tr_end = tr_start + len(trades) - 1
+    sub_r = tr_end + 1
+    for r in range(tr_start, tr_end + 1):
+        ws1[f"D{r}"] = f"=IF($B${sub_r}>0, B{r}/$B${sub_r}, 0)"
+
+    summary_rows = [
+        (sub_r, "Direct Cost Subtotal", f"=SUM(B{tr_start}:B{tr_end})", f"=SUM(C{tr_start}:C{tr_end})"),
+        (sub_r + 1, "Contingency", f"=ROUND(B{sub_r}*C8/100,2)", f"=ROUND(C{sub_r}*C8/100,2)"),
+        (sub_r + 2, "GST", f"=ROUND((B{sub_r}+B{sub_r+1})*C9/100,2)", f"=ROUND((C{sub_r}+C{sub_r+1})*C9/100,2)"),
+        (sub_r + 3, "GRAND TOTAL (INCL. GST)", f"=B{sub_r}+B{sub_r+1}+B{sub_r+2}", f"=C{sub_r}+C{sub_r+1}+C{sub_r+2}"),
+        (sub_r + 4, "Cost per sq.ft (Gross Slab Area)", f"=IF(C6>0, ROUND(B{sub_r+3}/C6, 2), 0)", f"=IF(C6*C5>0, ROUND(C{sub_r+3}/(C6*C5), 2), 0)"),
+    ]
+    for r, lbl, f1, f2 in summary_rows:
+        ws1[f"A{r}"] = lbl
+        ws1[f"B{r}"] = f1
+        ws1[f"C{r}"] = f2
+        ws1[f"B{r}"].number_format = inr_fmt
+        ws1[f"C{r}"].number_format = inr_fmt
+        for col in ("A", "B", "C", "D"):
+            ws1[f"{col}{r}"].border = border
+            if r in (sub_r, sub_r + 3):
+                ws1[f"{col}{r}"].fill = total_fill if r == sub_r + 3 else zebra_fill
+                ws1[f"{col}{r}"].font = b_font
+            elif r == sub_r + 4:
+                ws1[f"{col}{r}"].fill = accent_fill
+                ws1[f"{col}{r}"].font = b_font
+
+    # Scope, Inclusions & Exclusions block on Sheet 1
+    sc_r = sub_r + 6
+    ws1[f"A{sc_r}"] = "SCOPE, INCLUSIONS & COMMERCIAL EXCLUSIONS"
+    ws1[f"A{sc_r}"].font = h_font
+    for col in ("A", "B", "C", "D"):
+        ws1[f"{col}{sc_r}"].fill = navy_fill
+    cur = sc_r + 1
+    for inc in s["scope"]["inclusions"]:
+        ws1[f"A{cur}"] = f"INCLUDED: {inc}"
+        ws1[f"A{cur}"].font = r_font
+        cur += 1
+    for exc in s["scope"]["exclusions"]:
+        ws1[f"A{cur}"] = f"EXCLUDED: {exc}"
+        ws1[f"A{cur}"].font = Font(name="Calibri", size=10, color="92400E")
+        cur += 1
+
+    # ---- Sheet 3: Material Procurement Takeoff ----
+    ws3 = wb.create_sheet("Material Takeoff")
+    ws3["A1"] = "SITE MATERIAL PROCUREMENT TAKEOFF SCHEDULE (CIVIL & CORE FINISHES)"
+    ws3["A1"].font = t_font
+    for ci, h in enumerate(["Material Description", "Purchase Unit", "Qty (1 Floor)", "Total Tower Qty"], start=1):
+        c = ws3.cell(row=3, column=ci, value=h)
+        c.fill = navy_fill
+        c.font = h_font
+    for idx, m in enumerate(boq_data.get("materials", []), start=4):
+        ws3.cell(row=idx, column=1, value=m["material"]).border = border
+        ws3.cell(row=idx, column=2, value=m["unit"]).border = border
+        c3 = ws3.cell(row=idx, column=3, value=m["qty_1_flr"])
+        c4 = ws3.cell(row=idx, column=4, value=f"=ROUND(C{idx}*'Executive Summary'!$C$5,2)")
+        c3.number_format = qty_fmt
+        c4.number_format = qty_fmt
+        c3.border = border
+        c4.border = border
+    ws3.freeze_panes = "A4"
+
+    for ws in (ws1, ws2, ws3):
+        for col in ws.columns:
+            max_len = max((len(str(cell.value or "")) for cell in col), default=10)
+            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(max_len + 4, 13), 54)
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def boq_to_printable_html(boq_data: dict) -> str:
+    s = boq_data["summary"]
+    f = s["financials"]
+    a = s["assumptions"]
+    active_items = [it for it in boq_data["items"] if it.get("active", True)]
+
+    def inr(val):
+        return f"₹{val:,.0f}"
+
+    def tag_cls(basis):
+        if basis == "CAD Measured":
+            return "cad"
+        return "prov" if basis == "Provisional" else "tr"
+
+    item_rows = "".join(
+        f"<tr><td>{r['code']}</td><td>{r['category']}</td><td>{r['item']}</td><td><span class='tag {tag_cls(r['basis'])}'>{r['basis']}</span></td>"
+        f"<td>{r['unit']}</td><td class='n'>{r['net_qty']:,.2f}</td><td class='n'>{r['wastage_pct']}%</td>"
+        f"<td class='n'>{r['procure_qty']:,.2f}</td><td class='n'>{r['total_qty']:,.2f}</td>"
+        f"<td class='n'>{inr(r['rate'])}</td><td class='n'><b>{inr(r['amount_total'])}</b></td></tr>"
+        for r in active_items
+    )
+    mat_rows = "".join(
+        f"<tr><td>{m['material']}</td><td>{m['unit']}</td><td class='n'>{m['qty_1_flr']:,.2f}</td><td class='n'><b>{m['qty_total']:,.2f}</b></td></tr>"
+        for m in boq_data.get("materials", [])
+    )
+    inc_li = "".join(f"<li>{x}</li>" for x in s["scope"]["inclusions"])
+    exc_li = "".join(f"<li>{x}</li>" for x in s["scope"]["exclusions"])
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Industrial BOQ Report — {boq_data['meta']['project_name']}</title>
+<style>
+  body {{ font-family: 'Segoe UI', system-ui, sans-serif; color: #0f172a; margin: 26px; background: #fff; }}
+  .hdr {{ display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 3px solid #0f172a; padding-bottom: 10px; margin-bottom: 16px; }}
+  .hdr h1 {{ margin: 0; font-size: 21px; }}
+  .sub {{ font-size: 11.5px; color: #475569; margin-top: 4px; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }}
+  .kpi {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 9px 11px; background: #f8fafc; }}
+  .kpi .l {{ font-size: 9.5px; text-transform: uppercase; color: #64748b; font-weight: 700; }}
+  .kpi .v {{ font-size: 17px; font-weight: 800; color: #0f172a; margin-top: 2px; }}
+  .scope-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; font-size: 11px; }}
+  .scope-box {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 12px; }}
+  .scope-box.inc {{ background: #f0fdf4; border-color: #86efac; }}
+  .scope-box.exc {{ background: #fffbeb; border-color: #fcd34d; }}
+  .scope-box ul {{ margin: 4px 0 0 16px; padding: 0; line-height: 1.45; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 18px; }}
+  th {{ background: #1e293b; color: #fff; padding: 6px 7px; text-align: left; }}
+  td {{ padding: 5.5px 7px; border-bottom: 1px solid #e2e8f0; }}
+  tr:nth-child(even) td {{ background: #f8fafc; }}
+  .n {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .tag {{ font-size: 9px; padding: 2px 5px; border-radius: 3px; font-weight: 700; white-space: nowrap; }}
+  .cad {{ background: #dcfce7; color: #166534; }}
+  .tr {{ background: #fef3c7; color: #92400e; }}
+  .prov {{ background: #e0f2fe; color: #075985; }}
+  .totals {{ width: 380px; margin-left: auto; border: 1px solid #cbd5e1; border-radius: 6px; overflow: hidden; }}
+  .totals td {{ font-size: 12px; padding: 6px 12px; }}
+  .grand td {{ background: #0f172a !important; color: #fff; font-weight: 800; font-size: 13.5px; }}
+  .print-btn {{ background: #0284c7; color: #fff; border: none; padding: 9px 16px; border-radius: 6px; font-weight: 700; cursor: pointer; }}
+  @media print {{ .no-print {{ display: none; }} body {{ margin: 10mm; }} }}
+</style>
+</head>
+<body>
+<div class="hdr">
+  <div>
+    <h1>INDUSTRIAL BILL OF QUANTITIES &amp; COST REPORT</h1>
+    <div class="sub">Project: <b>{boq_data['meta']['project_name']}</b> | Scope: <b>{s['mode_label']}</b> | Floors: <b>{s['num_floors']}</b> | Flats/Flr: <b>{s['flats_per_floor']}</b> | Height: {a['floor_height_m']}m</div>
+  </div>
+  <button class="print-btn no-print" onclick="window.print()">Print / Save as PDF</button>
+</div>
+<div class="kpis">
+  <div class="kpi"><div class="l">Gross Slab Area (1 Flr)</div><div class="v">{s['gross_slab_sqft']:,.1f} sq.ft</div><div class="sub">{s['gross_slab_sqm']:,.2f} m²</div></div>
+  <div class="kpi"><div class="l">Net Clear Floor (1 Flr)</div><div class="v">{s['net_carpet_sqft']:,.1f} sq.ft</div><div class="sub">{s['net_carpet_sqm']:,.2f} m²</div></div>
+  <div class="kpi"><div class="l">Cost / sq.ft (Gross)</div><div class="v">{inr(f['cost_per_sqft_gross'])}</div><div class="sub">Incl. {s['contingency_pct']}% cont. &amp; {s['gst_pct']}% GST</div></div>
+  <div class="kpi"><div class="l">Tower Total ({s['num_floors']} Flrs)</div><div class="v">{inr(f['grand_total_tower'])}</div><div class="sub">1 Flr: {inr(f['grand_total_1_flr'])}</div></div>
+</div>
+<div class="scope-grid">
+  <div class="scope-box inc"><b>SCOPE &amp; INCLUSIONS</b><ul>{inc_li}</ul></div>
+  <div class="scope-box exc"><b>COMMERCIAL EXCLUSIONS</b><ul>{exc_li}</ul></div>
+</div>
+<h3>1. Detailed BOQ Schedule (IS-1200 Aligned)</h3>
+<table>
+  <thead><tr><th>Code</th><th>Category</th><th>Description</th><th>Basis</th><th>Unit</th><th class="n">Net (1F)</th><th class="n">Wast.</th><th class="n">Procure (1F)</th><th class="n">Total ({s['num_floors']}F)</th><th class="n">Rate</th><th class="n">Total Amt</th></tr></thead>
+  <tbody>{item_rows}</tbody>
+</table>
+<table class="totals">
+  <tr><td>Direct Cost (1 Floor)</td><td class="n">{inr(f['direct_cost_1_flr'])}</td></tr>
+  <tr><td>Contingency ({s['contingency_pct']}%)</td><td class="n">{inr(f['contingency_1_flr'])}</td></tr>
+  <tr><td>GST ({s['gst_pct']}%)</td><td class="n">{inr(f['gst_1_flr'])}</td></tr>
+  <tr><td><b>Grand Total (1 Floor)</b></td><td class="n"><b>{inr(f['grand_total_1_flr'])}</b></td></tr>
+  <tr class="grand"><td>TOWER TOTAL ({s['num_floors']} FLOORS)</td><td class="n">{inr(f['grand_total_tower'])}</td></tr>
+</table>
+<h3>2. Material Procurement Takeoff Schedule (Civil &amp; Core Finishes)</h3>
+<table>
+  <thead><tr><th>Material Description</th><th>Purchase Unit</th><th class="n">Qty (1 Floor)</th><th class="n">Total Tower Qty ({s['num_floors']} Flrs)</th></tr></thead>
+  <tbody>{mat_rows}</tbody>
+</table>
+</body>
+</html>"""

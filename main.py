@@ -1,28 +1,76 @@
-import tempfile
+import base64
+import csv
+import io
+import json
+import math
 import os
 import re
-import math
+import tempfile
 from collections import Counter
+
 import pymupdf
 import trimesh
-from fastapi import FastAPI, UploadFile, File, Form
+from fastapi import Body, FastAPI, File, Form, UploadFile
+from boq_industrial import (
+    boq_to_csv_bytes as ind_boq_csv,
+    boq_to_printable_html,
+    boq_to_xlsx_bytes,
+    compute_industrial_boq,
+    recalculate_boq_totals,
+)
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from shapely.geometry import Polygon, LineString, box
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
-app = FastAPI(title="Arch3D Exact Studio v1.9")
+try:
+    import ezdxf
+except ImportError:
+    ezdxf = None
 
-LATEST_GLB = {"bytes": None}
+app = FastAPI(title="Arch3D Exact Studio v2.1 + BOQ")
+
+LATEST_GLB = {"bytes": None, "labels": [], "audit": {}, "boq": None}
 LATEST_PREVIEW = {"png": None, "page_w": 0.0, "page_h": 0.0}
 PT_TO_METERS = 0.0254 / 72.0  # Exact: 1 PDF point = 1/72 inch
+SQM_TO_SQFT = 10.7639104
 
 ROOM_KEYWORDS = [
     "LIVING ROOM", "LIVING", "MASTER BEDROOM", "BEDROOM", "KITCHEN",
     "DINING", "TOILET", "WASH AREA", "SITOUT", "BALCONY", "WALK - IN",
     "WALK-IN", "WALK IN", "FOYER", "UTILITY", "STORE", "STUDY",
-    "PUJA", "DRESS", "LOBBY", "PASSAGE", "TERRACE", "HALL", "BATH"
+    "PUJA", "DRESS", "LOBBY", "PASSAGE", "TERRACE", "HALL", "BATH",
+    "DRY BALCONY", "SERVICE SLAB", "TERRACE", "VERANDAH", "DRAWING ROOM", "LOUNGE"
 ]
-DIM_REGEX = re.compile(r"(\d+\.\d{1,3})\s*[xX×]\s*(\d+\.\d{1,3})")
+
+# Universal Indian dimension regexes: meters (3.050x3.050), mm (3050x3050), ft-in (10'-6" x 12'-0")
+DIM_M_REGEX = re.compile(r"(\d+\.\d{1,3})\s*[xX×]\s*(\d+\.\d{1,3})")
+DIM_MM_REGEX = re.compile(r"\b(\d{4,5})\s*[xX×]\s*(\d{4,5})\b")
+DIM_FT_REGEX = re.compile(
+    r"(\d{1,2}\s*'\s*-?\s*\d{0,2}\s*\"?)\s*[xX×]\s*(\d{1,2}\s*'\s*-?\s*\d{0,2}\s*\"?)"
+)
+
+
+def parse_dimension_text(upper: str):
+    """Returns (formatted_dim_string, remaining_text) without rounding off CAD numbers."""
+    m = DIM_M_REGEX.search(upper)
+    if m:
+        d1, d2 = float(m.group(1)), float(m.group(2))
+        if min(d1, d2) >= 0.60 and max(d1, d2) <= 25.0:
+            return f"{m.group(1)} × {m.group(2)} m", DIM_M_REGEX.sub("", upper).strip(" -:")
+
+    m_ft = DIM_FT_REGEX.search(upper)
+    if m_ft:
+        p1 = " ".join(m_ft.group(1).split())
+        p2 = " ".join(m_ft.group(2).split())
+        return f"{p1} × {p2}", DIM_FT_REGEX.sub("", upper).strip(" -:")
+
+    m_mm = DIM_MM_REGEX.search(upper)
+    if m_mm:
+        d1, d2 = int(m_mm.group(1)), int(m_mm.group(2))
+        if min(d1, d2) >= 600 and max(d1, d2) <= 25000:
+            return f"{m_mm.group(1)} × {m_mm.group(2)} mm", DIM_MM_REGEX.sub("", upper).strip(" -:")
+
+    return None, upper
 
 
 def rgb_to_hex(rgb):
@@ -33,6 +81,14 @@ def rgb_to_hex(rgb):
         int(max(0, min(1, rgb[1])) * 255),
         int(max(0, min(1, rgb[2])) * 255),
     )
+
+
+def aci_to_hex(aci: int):
+    palette = {
+        1: "#ff0000", 2: "#ffff00", 3: "#00ff00", 4: "#00ffff",
+        5: "#0000ff", 6: "#ff00ff", 7: "#e2e8f0", 8: "#808080", 9: "#c0c0c0",
+    }
+    return palette.get(aci, "#94a3b8")
 
 
 def pdf_style_key(d):
@@ -72,52 +128,256 @@ def rect_dims(poly: Polygon):
     return max(d1, d2), min(d1, d2)
 
 
-def extract_room_labels(page, scale: float, page_h: float, cx: float, cy: float):
-    names = []
-    dims = []
+def is_sheet_border_or_titleblock(rect, page_w: float, page_h: float) -> bool:
+    """Filters out A0/A1 outer page frames and right-hand CAD title blocks."""
+    if rect is None:
+        return False
+    if page_w > 1200 and rect.x0 > page_w * 0.87:
+        return True
+    if rect.width > page_w * 0.75 or rect.height > page_h * 0.75:
+        return True
+    if rect.x0 < 20.0 and rect.y0 < 20.0:
+        return True
+    return False
 
-    text_dict = page.get_text("dict")
-    for block in text_dict.get("blocks", []):
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            txt = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
-            if not txt:
-                continue
-            upper = " ".join(txt.upper().split())
-            x0, y0, x1, y1 = line["bbox"]
-            mx = ((x0 + x1) / 2.0) * scale
-            my = (page_h - (y0 + y1) / 2.0) * scale
 
-            m = DIM_REGEX.search(upper)
-            if m:
-                d1, d2 = float(m.group(1)), float(m.group(2))
-                if min(d1, d2) >= 0.60 and max(d1, d2) <= 25.0:
-                    dims.append({"text": f"{m.group(1)} × {m.group(2)} m", "x": mx, "y": my, "used": False})
-                    rem = DIM_REGEX.sub("", upper).strip(" -:")
-                    for kw in ROOM_KEYWORDS:
-                        if kw in rem:
-                            names.append({"name": kw.title(), "x": mx, "y": my})
-                            break
-                    continue
+# ===================== BOQ ESTIMATION ENGINE =====================
+def _safe_union(polys):
+    valid = [p.buffer(0) for p in (polys or []) if p is not None and not p.is_empty]
+    return unary_union(valid) if valid else Polygon()
 
-            if "DUCT" in upper or "WIDE" in upper or "SUNK" in upper:
-                continue
-            for kw in ROOM_KEYWORDS:
-                if kw == upper or (kw in upper and len(upper) <= len(kw) + 6):
-                    clean_name = "Walk-In" if "WALK" in kw else kw.title()
-                    names.append({"name": clean_name, "x": mx, "y": my})
-                    break
 
+def _split_rcc_vs_masonry(walls_union, rcc_min_thick: float = 0.175):
+    """Separates thick RCC walls/columns (>= 175mm) from thin partition walls (< 175mm)."""
+    if walls_union is None or walls_union.is_empty:
+        return Polygon(), Polygon()
+    half_t = rcc_min_thick / 2.0
+    rcc_core = walls_union.buffer(-half_t, join_style=2)
+    if rcc_core.is_empty:
+        return Polygon(), walls_union
+    rcc_geom = rcc_core.buffer(half_t + 0.005, join_style=2).intersection(walls_union)
+    masonry_geom = walls_union.difference(rcc_geom)
+    return rcc_geom, masonry_geom
+
+
+def _ft_str_to_m(s: str) -> float:
+    m = re.match(r"(\d{1,2})\s*'\s*-?\s*(\d{0,2})", s.strip())
+    if not m:
+        return 0.0
+    ft = float(m.group(1))
+    inch = float(m.group(2)) if m.group(2) else 0.0
+    return (ft + inch / 12.0) * 0.3048
+
+
+def _parse_single_dim_m(dim_text: str):
+    if not dim_text:
+        return None
+    m_m = DIM_M_REGEX.search(dim_text)
+    if m_m:
+        return float(m_m.group(1)), float(m_m.group(2))
+    m_mm = DIM_MM_REGEX.search(dim_text)
+    if m_mm:
+        return float(m_mm.group(1)) / 1000.0, float(m_mm.group(2)) / 1000.0
+    m_ft = DIM_FT_REGEX.search(dim_text)
+    if m_ft:
+        return _ft_str_to_m(m_ft.group(1)), _ft_str_to_m(m_ft.group(2))
+    return None
+
+
+def _parse_label_areas(room_labels):
+    """Returns (total_sqm, matched_count, total_count) from printed CAD room dimensions."""
+    total_sqm = 0.0
+    matched = 0
+    labels = room_labels or []
+    for lbl in labels:
+        dims = _parse_single_dim_m(str(lbl.get("dim", "") or ""))
+        if dims:
+            total_sqm += dims[0] * dims[1]
+            matched += 1
+    return round(total_sqm, 2), matched, len(labels)
+
+
+def compute_boq(
+    walls_union,
+    solid_footprint,
+    toilet_floors=None,
+    sitout_floors=None,
+    wash_floors=None,
+    room_labels=None,
+    floor_height: float = 3.00,
+    slab_thickness: float = 0.15,
+    dado_height: float = 2.10,
+    ext_opening_pct: float = 18.0,
+    int_opening_pct: float = 12.0,
+    rcc_min_thick: float = 0.175,
+    cx: float = 0.0,
+    cy: float = 0.0,
+):
+    toilet_floors = toilet_floors or []
+    sitout_floors = sitout_floors or []
+    wash_floors = wash_floors or []
+    room_labels = room_labels or []
+
+    clear_height = max(floor_height - slab_thickness, 2.10)
+    ext_factor = max(0.0, 1.0 - (ext_opening_pct / 100.0))
+    int_factor = max(0.0, 1.0 - (int_opening_pct / 100.0))
+
+    # 1. Footprint & Flooring Breakdown
+    gross_slab_sqm = solid_footprint.area if solid_footprint and not solid_footprint.is_empty else 0.0
+    walls_in_slab = walls_union.intersection(solid_footprint) if (walls_union and not walls_union.is_empty) else Polygon()
+    wall_footprint_sqm = walls_in_slab.area
+    net_floor_geom = solid_footprint.difference(walls_union) if (solid_footprint and not solid_footprint.is_empty) else Polygon()
+    net_carpet_sqm = net_floor_geom.area
+
+    toilet_u = _safe_union(toilet_floors).intersection(net_floor_geom)
+    sitout_u = _safe_union(sitout_floors).intersection(net_floor_geom)
+    wash_u = _safe_union(wash_floors).intersection(net_floor_geom)
+
+    # Fallback: if PDF has no sunk-slab fills, detect Toilet / Balcony / Wash from room labels & enclosed polygons
+    room_cells = [p for p in extract_polys(solid_footprint.difference(walls_union.buffer(0.08))) if 0.8 <= p.area <= 28.0]
+    fb_toilet_sqm, fb_toilet_perim = 0.0, 0.0
+    fb_sitout_sqm = 0.0
+    fb_wash_sqm, fb_wash_perim = 0.0, 0.0
+    if toilet_u.is_empty or sitout_u.is_empty or wash_u.is_empty:
+        for lbl in room_labels:
+            nm = str(lbl.get("name", "")).upper()
+            pt = Point(lbl["x"] + cx, lbl["y"] + cy)
+            cell = next((c for c in room_cells if c.contains(pt)), None)
+            dims = _parse_single_dim_m(str(lbl.get("dim", "") or ""))
+            area_est = cell.area if cell is not None else (dims[0] * dims[1] if dims else 0.0)
+            perim_est = cell.length if cell is not None else (2.0 * (dims[0] + dims[1]) if dims else 0.0)
+            if any(k in nm for k in ("TOILET", "BATH", "WC")):
+                if toilet_u.is_empty:
+                    fb_toilet_sqm += area_est if area_est > 0 else 3.2
+                    fb_toilet_perim += perim_est if perim_est > 0 else 7.2
+            elif any(k in nm for k in ("DRY BALCONY", "WASH", "UTILITY")):
+                if wash_u.is_empty:
+                    fb_wash_sqm += area_est if area_est > 0 else 3.5
+                    fb_wash_perim += perim_est if perim_est > 0 else 7.5
+            elif any(k in nm for k in ("BALCONY", "SITOUT", "TERRACE", "VERANDAH")):
+                if sitout_u.is_empty:
+                    fb_sitout_sqm += area_est if area_est > 0 else 5.0
+
+    toilet_sqm = toilet_u.area if not toilet_u.is_empty else fb_toilet_sqm
+    sitout_sqm = sitout_u.area if not sitout_u.is_empty else fb_sitout_sqm
+    wash_sqm = wash_u.area if not wash_u.is_empty else fb_wash_sqm
+    wet_total_sqm = toilet_sqm + sitout_sqm + wash_sqm
+    main_vitrified_sqm = max(0.0, net_carpet_sqm - wet_total_sqm)
+
+    # 2. Structural RCC vs. AAC Partition Masonry
+    rcc_geom, masonry_geom = _split_rcc_vs_masonry(walls_in_slab, rcc_min_thick=rcc_min_thick)
+    rcc_footprint_sqm = rcc_geom.area
+    masonry_footprint_sqm = masonry_geom.area
+
+    rcc_wall_cum = rcc_footprint_sqm * floor_height * ext_factor
+    rcc_slab_cum = gross_slab_sqm * slab_thickness
+
+    masonry_perim = masonry_geom.length
+    masonry_centerline_m = masonry_perim / 2.0
+    masonry_area_sqm = masonry_centerline_m * clear_height * int_factor
+    masonry_vol_cum = masonry_footprint_sqm * clear_height * int_factor
+
+    # 3. External vs. Internal Wall Faces
+    total_wall_face_m = walls_in_slab.length
+    ext_boundary_band = solid_footprint.boundary.buffer(0.65)
+    ext_wall_face_m = walls_in_slab.boundary.intersection(ext_boundary_band).length
+    int_wall_face_m = max(0.0, total_wall_face_m - ext_wall_face_m)
+
+    # 4. Wet Area Dado, Waterproofing & Skirting
+    toilet_perim_m = toilet_u.length if not toilet_u.is_empty else fb_toilet_perim
+    toilet_dado_sqm = max(0.0, toilet_perim_m * dado_height * 0.88)
+
+    wet_perim_m = toilet_perim_m + (wash_u.length if not wash_u.is_empty else fb_wash_perim)
+    waterproofing_sqm = wet_total_sqm + (wet_perim_m * 0.30)
+
+    skirting_rmt = max(0.0, (int_wall_face_m - toilet_perim_m) * int_factor)
+
+    # 5. Plaster & Painting
+    int_plaster_sqm = max(0.0, (int_wall_face_m * clear_height * int_factor) - toilet_dado_sqm)
+    ext_plaster_sqm = ext_wall_face_m * floor_height * ext_factor
+    ceiling_paint_sqm = net_carpet_sqm
+
+    # 6. Audit Cross-Check against CAD Text Dimensions
+    parsed_text_sqm, dims_matched, dims_total = _parse_label_areas(room_labels)
+
+    items = [
+        {"category": "Structure (RCC)", "item": "RCC Floor Slab Concrete", "unit": "cu.m", "net_qty": round(rcc_slab_cum, 2), "wastage_pct": 3.0, "procure_qty": round(rcc_slab_cum * 1.03, 2)},
+        {"category": "Structure (RCC)", "item": f"RCC Shear Walls & Columns (>= {int(rcc_min_thick*1000)}mm)", "unit": "cu.m", "net_qty": round(rcc_wall_cum, 2), "wastage_pct": 3.0, "procure_qty": round(rcc_wall_cum * 1.03, 2)},
+        {"category": "Masonry", "item": f"AAC Blockwork Partitions (< {int(rcc_min_thick*1000)}mm)", "unit": "sq.m", "net_qty": round(masonry_area_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(masonry_area_sqm * 1.05, 2)},
+        {"category": "Masonry", "item": "AAC Blockwork Volume", "unit": "cu.m", "net_qty": round(masonry_vol_cum, 2), "wastage_pct": 5.0, "procure_qty": round(masonry_vol_cum * 1.05, 2)},
+        {"category": "Flooring", "item": "Main Vitrified Tile Flooring (Living/Bed/Kitchen/Lobby)", "unit": "sq.m", "net_qty": round(main_vitrified_sqm, 2), "wastage_pct": 7.0, "procure_qty": round(main_vitrified_sqm * 1.07, 2)},
+        {"category": "Flooring", "item": "Anti-Skid Toilet Flooring", "unit": "sq.m", "net_qty": round(toilet_sqm, 2), "wastage_pct": 8.0, "procure_qty": round(toilet_sqm * 1.08, 2)},
+        {"category": "Flooring", "item": "Balcony / Sitout Anti-Skid Flooring", "unit": "sq.m", "net_qty": round(sitout_sqm, 2), "wastage_pct": 7.0, "procure_qty": round(sitout_sqm * 1.07, 2)},
+        {"category": "Flooring", "item": "Dry Balcony / Wash Area Flooring", "unit": "sq.m", "net_qty": round(wash_sqm, 2), "wastage_pct": 8.0, "procure_qty": round(wash_sqm * 1.08, 2)},
+        {"category": "Flooring", "item": f"Toilet Wall Dado Tiling (up to {dado_height:.1f}m)", "unit": "sq.m", "net_qty": round(toilet_dado_sqm, 2), "wastage_pct": 10.0, "procure_qty": round(toilet_dado_sqm * 1.10, 2)},
+        {"category": "Flooring", "item": "Vitrified Tile Skirting (100mm)", "unit": "RMT", "net_qty": round(skirting_rmt, 2), "wastage_pct": 7.0, "procure_qty": round(skirting_rmt * 1.07, 2)},
+        {"category": "Waterproofing", "item": "Wet Area Waterproofing (Floor + 300mm Turn-up)", "unit": "sq.m", "net_qty": round(waterproofing_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(waterproofing_sqm * 1.05, 2)},
+        {"category": "Finishes", "item": "Internal Gypsum / Plaster (Net of Dado & Openings)", "unit": "sq.m", "net_qty": round(int_plaster_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(int_plaster_sqm * 1.05, 2)},
+        {"category": "Finishes", "item": "Internal Wall Putty & Emulsion Paint", "unit": "sq.m", "net_qty": round(int_plaster_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(int_plaster_sqm * 1.05, 2)},
+        {"category": "Finishes", "item": "Ceiling Putty & OBD Paint", "unit": "sq.m", "net_qty": round(ceiling_paint_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(ceiling_paint_sqm * 1.05, 2)},
+        {"category": "Finishes", "item": "External Sand-Faced Plaster & Weathercoat Paint", "unit": "sq.m", "net_qty": round(ext_plaster_sqm, 2), "wastage_pct": 5.0, "procure_qty": round(ext_plaster_sqm * 1.05, 2)},
+    ]
+
+    return {
+        "summary": {
+            "gross_slab_sqm": round(gross_slab_sqm, 2),
+            "gross_slab_sqft": round(gross_slab_sqm * SQM_TO_SQFT, 1),
+            "net_carpet_sqm": round(net_carpet_sqm, 2),
+            "net_carpet_sqft": round(net_carpet_sqm * SQM_TO_SQFT, 1),
+            "wall_footprint_sqm": round(wall_footprint_sqm, 2),
+            "parsed_cad_text_sqm": parsed_text_sqm,
+            "dims_matched": dims_matched,
+            "dims_total": dims_total,
+            "assumptions": {
+                "floor_height_m": floor_height,
+                "slab_thickness_m": slab_thickness,
+                "clear_height_m": round(clear_height, 2),
+                "ext_opening_deduction_pct": ext_opening_pct,
+                "int_opening_deduction_pct": int_opening_pct,
+            },
+        },
+        "items": items,
+    }
+
+
+def boq_to_csv_bytes(boq_data) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    s = boq_data["summary"]
+    a = s["assumptions"]
+    writer.writerow(["ARCH3D STUDIO - AUTOMATED BOQ ESTIMATION REPORT"])
+    writer.writerow(["Gross Slab Area (sq.m)", s["gross_slab_sqm"], "Gross Slab Area (sq.ft)", s["gross_slab_sqft"]])
+    writer.writerow(["Net Clear Floor Area (sq.m)", s["net_carpet_sqm"], "Net Clear Floor Area (sq.ft)", s["net_carpet_sqft"]])
+    writer.writerow(["Wall Footprint Area (sq.m)", s["wall_footprint_sqm"], "CAD Text Audit Area (sq.m)", s["parsed_cad_text_sqm"]])
+    writer.writerow(["Floor Height (m)", a["floor_height_m"], "Slab Thickness (m)", a["slab_thickness_m"], "Ext/Int Opening Ded. (%)", f"{a['ext_opening_deduction_pct']}% / {a['int_opening_deduction_pct']}%"])
+    writer.writerow([])
+    writer.writerow(["Category", "BOQ Line Item", "Unit", "Net Measured Qty", "Wastage %", "Procurement Qty"])
+    for row in boq_data["items"]:
+        writer.writerow([
+            row["category"],
+            row["item"],
+            row["unit"],
+            row["net_qty"],
+            row["wastage_pct"],
+            row["procure_qty"],
+        ])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+# ===================== LABEL & FILE PARSERS =====================
+def match_names_and_dims(names, dims, cx: float, cy: float):
     unique_names = []
     for n in names:
-        if not any(u["name"] == n["name"] and math.hypot(u["x"] - n["x"], u["y"] - n["y"]) < 0.8 for u in unique_names):
+        if not any(
+            u["name"] == n["name"] and math.hypot(u["x"] - n["x"], u["y"] - n["y"]) < 0.8
+            for u in unique_names
+        ):
             unique_names.append(n)
 
     labels = []
     for n in unique_names:
         best_dim = None
-        best_dist = 1.6
+        best_dist = 1.8
         for d in dims:
             if d["used"]:
                 continue
@@ -138,12 +398,49 @@ def extract_room_labels(page, scale: float, page_h: float, cx: float, cy: float)
     return labels
 
 
+def extract_room_labels(page, scale: float, page_w: float, page_h: float, cx: float, cy: float):
+    names, dims = [], []
+    text_dict = page.get_text("dict")
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            txt = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+            if not txt:
+                continue
+            x0, y0, x1, y1 = line["bbox"]
+            if page_w > 1200 and x0 > page_w * 0.87:
+                continue
+            upper = " ".join(txt.upper().split())
+            mx = ((x0 + x1) / 2.0) * scale
+            my = (page_h - (y0 + y1) / 2.0) * scale
+
+            dim_str, rem = parse_dimension_text(upper)
+            if dim_str:
+                dims.append({"text": dim_str, "x": mx, "y": my, "used": False})
+                for kw in ROOM_KEYWORDS:
+                    if kw in rem:
+                        names.append({"name": "Walk-In" if "WALK" in kw else kw.title(), "x": mx, "y": my})
+                        break
+                continue
+
+            if "DUCT" in upper or "WIDE" in upper or "SUNK" in upper:
+                continue
+            for kw in ROOM_KEYWORDS:
+                if kw == upper or (kw in upper and len(upper) <= len(kw) + 6):
+                    clean_name = "Walk-In" if "WALK" in kw else kw.title()
+                    names.append({"name": clean_name, "x": mx, "y": my})
+                    break
+
+    return match_names_and_dims(names, dims, cx, cy)
+
+
 def inspect_pdf(file_bytes: bytes):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     page = doc[0]
     drawings = page.get_drawings()
 
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5), alpha=False)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(1.25, 1.25), alpha=False)
     LATEST_PREVIEW["png"] = pix.tobytes("png")
     LATEST_PREVIEW["page_w"] = float(page.rect.width)
     LATEST_PREVIEW["page_h"] = float(page.rect.height)
@@ -157,7 +454,7 @@ def inspect_pdf(file_bytes: bytes):
 
     layers = [
         {"layer": k, "count": v, "color": style_colors[k]}
-        for k, v in style_counts.most_common(35)
+        for k, v in style_counts.most_common(40)
     ]
     return {
         "mode": "pdf",
@@ -166,6 +463,42 @@ def inspect_pdf(file_bytes: bytes):
         "page_h_pt": LATEST_PREVIEW["page_h"],
         "layers": layers,
     }
+
+
+def inspect_dxf(file_bytes: bytes):
+    if ezdxf is None:
+        raise ValueError("ezdxf is not installed. Run: pip install ezdxf")
+    with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = tmp.name
+    try:
+        doc = ezdxf.readfile(tmp_path)
+        msp = doc.modelspace()
+        counts = Counter()
+        colors = {}
+        for e in msp:
+            if e.dxftype() in ("LINE", "LWPOLYLINE", "POLYLINE", "HATCH"):
+                lyr = e.dxf.layer
+                counts[lyr] += 1
+                if lyr not in colors:
+                    layer_obj = doc.layers.get(lyr) if lyr in doc.layers else None
+                    aci = getattr(layer_obj.dxf, "color", 7) if layer_obj else 7
+                    colors[lyr] = aci_to_hex(aci)
+        layers = [
+            {"layer": f"DXF | {k}", "count": v, "color": colors[k]}
+            for k, v in counts.most_common(45)
+        ]
+        LATEST_PREVIEW["png"] = None
+        return {
+            "mode": "dxf",
+            "total_paths": sum(counts.values()),
+            "page_w_pt": 0.0,
+            "page_h_pt": 0.0,
+            "layers": layers,
+        }
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 def extrude_list(polys, z_bottom: float, z_top: float, rgba):
@@ -187,6 +520,224 @@ def extrude_list(polys, z_bottom: float, z_top: float, rgba):
     return meshes
 
 
+def build_3d_scene_from_geometry(
+    rcc_polygons,
+    masonry_lines,
+    toilet_floors,
+    wash_floors,
+    sitout_floors,
+    wall_height: float,
+    line_thickness: float,
+    seal_radius: float,
+    effective_scale: float,
+    label_builder,
+    window_lines=None,
+    door_leaf_lines=None,
+    slab_thickness: float = 0.15,
+    ext_opening_pct: float = 18.0,
+    int_opening_pct: float = 12.0,
+):
+    window_lines = window_lines or []
+    door_leaf_lines = door_leaf_lines or []
+    wall_polys = list(rcc_polygons)
+    if masonry_lines:
+        hatch_lines, straight_lines = [], []
+        for ln in masonry_lines:
+            coords = list(ln.coords)
+            is_hatch = False
+            if len(coords) == 2:
+                dx = abs(coords[1][0] - coords[0][0])
+                dy = abs(coords[1][1] - coords[0][1])
+                ang = math.degrees(math.atan2(dy, dx)) if (dx + dy) > 1e-6 else 0.0
+                if 15.0 <= ang <= 75.0 and ln.length < 0.65:
+                    is_hatch = True
+            if is_hatch:
+                hatch_lines.append(ln)
+            else:
+                straight_lines.append(ln)
+
+        if hatch_lines:
+            hatch_raw = unary_union([ln.buffer(0.06, cap_style=2, join_style=2) for ln in hatch_lines])
+            for cluster in extract_polys(hatch_raw):
+                length, thick = rect_dims(cluster)
+                if length >= 0.30 and thick <= 0.60:
+                    wall_polys.append(cluster.minimum_rotated_rectangle)
+                elif cluster.area >= 0.05:
+                    wall_polys.append(cluster.simplify(0.05, preserve_topology=True))
+
+        if straight_lines:
+            mas_raw = unary_union([ln.buffer(line_thickness / 2.0, cap_style=2, join_style=2) for ln in straight_lines])
+            if not mas_raw.is_empty:
+                r = max(seal_radius, 0.09)
+                mas_raw = mas_raw.buffer(r, join_style=2).buffer(-r, join_style=2)
+                mas_raw = mas_raw.simplify(0.005, preserve_topology=True)
+                if not mas_raw.is_valid:
+                    mas_raw = mas_raw.buffer(0)
+            wall_polys.extend(extract_polys(mas_raw))
+
+    if not wall_polys:
+        raise ValueError("No valid wall geometry extracted. Assign at least one Wall layer.")
+
+    walls_union = unary_union(wall_polys)
+    if not walls_union.is_valid:
+        walls_union = walls_union.buffer(0)
+    clean_walls = []
+    for p in extract_polys(walls_union):
+        holes = [r for r in p.interiors if Polygon(r).area >= 0.05]
+        cp = Polygon(p.exterior, holes).simplify(0.005, preserve_topology=True)
+        if not cp.is_valid:
+            cp = cp.buffer(0)
+        clean_walls.extend(extract_polys(cp))
+    if clean_walls:
+        walls_union = unary_union(clean_walls)
+
+    win_sills, win_headers, win_frames, win_glass = [], [], [], []
+    window_count = 0
+    if window_lines:
+        wbox = box(*walls_union.bounds).buffer(0.5)
+        window_lines = [ln for ln in window_lines if wbox.intersects(ln)]
+        win_raw = unary_union([ln.buffer(0.055, cap_style=2, join_style=2) for ln in window_lines])
+        for cluster in extract_polys(win_raw):
+            length, thick = rect_dims(cluster)
+            if length >= 0.25:
+                mrr = cluster.minimum_rotated_rectangle
+                window_count += 1
+                is_slider = length > 1.85
+                sill_h = 0.0 if is_slider else 0.90
+                head_h = 2.15 if is_slider else 2.10
+                if sill_h > 0:
+                    win_sills.append(mrr)
+                win_headers.append((mrr, head_h))
+
+                frame_poly = mrr.buffer(-0.015, join_style=2)
+                glass_poly = mrr.buffer(-0.045, join_style=2)
+                if not frame_poly.is_empty:
+                    win_frames.append((frame_poly, sill_h, head_h))
+                if not glass_poly.is_empty:
+                    win_glass.append((glass_poly, sill_h + 0.04, head_h - 0.04))
+
+    door_polys = []
+    if door_leaf_lines:
+        door_raw = unary_union([ln.buffer(0.022, cap_style=2, join_style=2) for ln in door_leaf_lines])
+        for dp in extract_polys(door_raw):
+            length, thick = rect_dims(dp)
+            if 0.62 <= length <= 1.30 and thick <= 0.14:
+                door_polys.append(dp.minimum_rotated_rectangle)
+
+    wall_meshes = extrude_list(extract_polys(walls_union), 0.0, wall_height, [242, 238, 230, 255])
+    sill_meshes = extrude_list(win_sills, 0.0, 0.90, [242, 238, 230, 255])
+    header_meshes = []
+    for poly, head_h in win_headers:
+        header_meshes.extend(extrude_list(extract_polys(poly), head_h, wall_height, [242, 238, 230, 255]))
+
+    frame_meshes = []
+    for poly, z0, z1 in win_frames:
+        frame_meshes.extend(extrude_list(extract_polys(poly), z0, z0 + 0.04, [45, 55, 68, 255]))
+        frame_meshes.extend(extrude_list(extract_polys(poly), z1 - 0.04, z1, [45, 55, 68, 255]))
+        rim = poly.difference(poly.buffer(-0.03, join_style=2))
+        frame_meshes.extend(extrude_list(extract_polys(rim), z0, z1, [45, 55, 68, 255]))
+
+    glass_meshes = []
+    for poly, z0, z1 in win_glass:
+        glass_meshes.extend(extrude_list(extract_polys(poly), z0, z1, [14, 165, 233, 120]))
+        minx, miny, maxx, maxy = poly.bounds
+        span_x, span_y = maxx - minx, maxy - miny
+        if max(span_x, span_y) > 1.85:
+            if span_x >= span_y:
+                mid_x = (minx + maxx) / 2.0
+                mullion = box(mid_x - 0.02, miny, mid_x + 0.02, maxy)
+            else:
+                mid_y = (miny + maxy) / 2.0
+                mullion = box(minx, mid_y - 0.02, maxx, mid_y + 0.02)
+            frame_meshes.extend(extrude_list([mullion], z0, z1, [45, 55, 68, 255]))
+
+    door_meshes = extrude_list(door_polys, 0.0, 2.10, [139, 90, 43, 255])
+    combined_walls = trimesh.util.concatenate(wall_meshes + sill_meshes + header_meshes)
+    bounds = combined_walls.bounds
+    min_x, min_y, _ = bounds[0]
+    max_x, max_y, _ = bounds[1]
+    width_m = float(max_x - min_x)
+    depth_m = float(max_y - min_y)
+    cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+
+    room_labels = label_builder(cx, cy)
+
+    try:
+        foot_src = unary_union([walls_union] + [ln.buffer(0.15) for ln in window_lines]) if window_lines else walls_union
+        solid_footprint = foot_src.buffer(4.8, cap_style=3, join_style=2).buffer(-4.65, cap_style=3, join_style=2).simplify(0.02, preserve_topology=True)
+        if solid_footprint.is_empty or not solid_footprint.is_valid:
+            solid_footprint = box(min_x, min_y, max_x, max_y)
+    except Exception:
+        solid_footprint = box(min_x, min_y, max_x, max_y)
+
+    lbl_pts = [(l["x"] + cx, l["y"] + cy) for l in room_labels]
+    void_cuts = [
+        v for v in extract_polys(solid_footprint.difference(walls_union.buffer(0.08)))
+        if 2.5 < v.area < 150.0
+        and not v.buffer(0.1).intersects(solid_footprint.boundary)
+        and not any(v.contains(Point(pt)) for pt in lbl_pts)
+    ]
+    if void_cuts:
+        solid_footprint = solid_footprint.difference(unary_union(void_cuts))
+
+    # Compute BOQ from exact verified Shapely polygons
+    boq_report = compute_industrial_boq(
+        walls_union=walls_union,
+        solid_footprint=solid_footprint,
+        toilet_floors=toilet_floors,
+        sitout_floors=sitout_floors,
+        wash_floors=wash_floors,
+        room_labels=room_labels,
+        floor_height=wall_height,
+        slab_thickness=slab_thickness,
+        ext_opening_pct=ext_opening_pct,
+        int_opening_pct=int_opening_pct,
+        cx=cx,
+        cy=cy,
+    )
+
+    sunk_all = toilet_floors + wash_floors + sitout_floors
+    if sunk_all:
+        main_floor_geom = solid_footprint.difference(unary_union(sunk_all))
+    else:
+        main_floor_geom = solid_footprint
+
+    main_floor_meshes = extrude_list(extract_polys(main_floor_geom), -0.25, 0.0, [214, 192, 162, 255])
+    toilet_meshes = extrude_list(toilet_floors, -0.25, -0.05, [218, 226, 232, 255])
+    wash_meshes = extrude_list(wash_floors, -0.25, -0.20, [202, 218, 228, 255])
+    wet_floor_meshes = toilet_meshes + wash_meshes
+    sitout_floor_meshes = extrude_list(sitout_floors, -0.25, -0.15, [190, 185, 178, 255])
+
+    scene = trimesh.Scene()
+
+    def add_group(meshes, name):
+        if not meshes:
+            return
+        comb = trimesh.util.concatenate(meshes)
+        comb.apply_translation([-cx, -cy, 0.0])
+        scene.add_geometry(comb, node_name=name)
+
+    add_group(wall_meshes + sill_meshes + header_meshes, "Walls_Plaster")
+    add_group(frame_meshes, "Window_Frames")
+    add_group(glass_meshes, "Window_Glass")
+    add_group(door_meshes, "Doors_Wood")
+    add_group(main_floor_meshes, "Floor_Main")
+    add_group(wet_floor_meshes, "Floor_Wet")
+    add_group(sitout_floor_meshes, "Floor_Sitout")
+
+    glb_bytes = scene.export(file_type="glb")
+    audit = {
+        "width_m": round(width_m, 2),
+        "depth_m": round(depth_m, 2),
+        "height_m": round(wall_height, 2),
+        "windows_detected": window_count,
+        "doors_detected": len(door_polys),
+        "rooms_labeled": len(room_labels),
+        "effective_scale_1_to": round(effective_scale, 2),
+    }
+    return glb_bytes, audit, room_labels, boq_report
+
+
 def parse_pdf_to_3d(
     file_bytes: bytes,
     wall_height: float,
@@ -196,39 +747,54 @@ def parse_pdf_to_3d(
     seal_radius: float,
     max_wall_thick: float,
     selected_walls: str,
-    selected_windows: str,
-    selected_doors: str,
+    selected_sunk_05: str,
+    selected_sunk_15: str,
+    selected_sunk_20: str,
+    selected_windows: str = "",
+    selected_doors: str = "",
+    slab_thickness: float = 0.15,
+    ext_opening_pct: float = 18.0,
+    int_opening_pct: float = 12.0,
 ):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     page = doc[0]
+    page_w = page.rect.width
     page_h = page.rect.height
 
     scale = custom_m_per_pt if custom_m_per_pt > 0 else PT_TO_METERS * pdf_scale
     wall_styles = {s.strip() for s in selected_walls.split("||") if s.strip()}
-    win_styles = set()  # walls-only
-    door_styles = set()  # walls-only
+    sunk05_styles = {s.strip() for s in selected_sunk_05.split("||") if s.strip()}
+    sunk15_styles = {s.strip() for s in selected_sunk_15.split("||") if s.strip()}
+    sunk20_styles = {s.strip() for s in selected_sunk_20.split("||") if s.strip()}
+    win_styles = {s.strip() for s in selected_windows.split("||") if s.strip()}
+    door_styles = {s.strip() for s in selected_doors.split("||") if s.strip()}
 
-    rcc_polygons = []
-    masonry_lines = []
-    window_lines = []
-    door_leaf_lines = []
-    toilet_floors = []
-    wash_floors = []
-    sitout_floors = []
+    rcc_polygons, masonry_lines, window_lines, door_leaf_lines = [], [], [], []
+    toilet_floors, wash_floors, sitout_floors = [], [], []
 
     for d in page.get_drawings():
+        if is_sheet_border_or_titleblock(d.get("rect"), page_w, page_h):
+            continue
+
         key, col = pdf_style_key(d)
         is_fill = d.get("fill") is not None
-
-        is_toilet_fill = is_fill and col == "#dbffb3"
-        is_wash_fill = is_fill and col == "#7edfff"
-        is_sitout_fill = is_fill and col in ("#ffe6ff",)
 
         in_wall = key in wall_styles
         in_win = key in win_styles
         in_door = key in door_styles
+        is_toilet_fill = key in sunk05_styles or (is_fill and col == "#dbffb3")
+        is_sitout_fill = key in sunk15_styles or (is_fill and col == "#ffe6ff")
+        is_wash_fill = key in sunk20_styles or (is_fill and col == "#7edfff")
 
         if not (in_wall or in_win or in_door or is_toilet_fill or is_wash_fill or is_sitout_fill):
+            continue
+
+        items = d.get("items", [])
+        if in_wall and col == "#ff00ff" and (
+            any(it[0] == "c" for it in items)
+            or len(items) > 12
+            or (d.get("rect") and min(d["rect"].width, d["rect"].height) * scale > 0.35 and max(d["rect"].width, d["rect"].height) * scale < 3.5)
+        ):
             continue
 
         current_chain = []
@@ -252,7 +818,7 @@ def parse_pdf_to_3d(
                         rcc_polygons.append(p)
             current_chain = []
 
-        for item in d["items"]:
+        for item in items:
             op = item[0]
             if op == "l":
                 p1, p2 = item[1], item[2]
@@ -296,156 +862,174 @@ def parse_pdf_to_3d(
                         masonry_lines.append(LineString([(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]))
                     elif in_win and 0.25 <= span <= 4.5:
                         window_lines.append(LineString([(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]))
+            elif op == "qu":
+                q = item[1]
+                pts = [
+                    (q.ul.x * scale, (page_h - q.ul.y) * scale),
+                    (q.ur.x * scale, (page_h - q.ur.y) * scale),
+                    (q.lr.x * scale, (page_h - q.lr.y) * scale),
+                    (q.ll.x * scale, (page_h - q.ll.y) * scale),
+                ]
+                poly = Polygon(pts)
+                if poly.is_valid and poly.area > 1e-5:
+                    if in_wall and is_real_wall(poly, max_wall_thick):
+                        rcc_polygons.append(poly)
 
         if is_fill:
             flush_chain()
 
-    # Exact wall union with only hatch-sealing (no distorting simplify/open)
-    wall_polys = list(rcc_polygons)
-    if masonry_lines:
-        mas_raw = unary_union([ln.buffer(line_thickness / 2.0, cap_style=2, join_style=2) for ln in masonry_lines])
-        if not mas_raw.is_empty:
-            r = max(seal_radius, 0.11)
-            mas_raw = mas_raw.buffer(r, join_style=2).buffer(-r, join_style=2)
-            mas_raw = mas_raw.simplify(0.055, preserve_topology=True)
-            if not mas_raw.is_valid:
-                mas_raw = mas_raw.buffer(0)
-        wall_polys.extend(extract_polys(mas_raw))
-
-    if not wall_polys:
-        raise ValueError("No valid wall geometry extracted. Assign at least one Wall layer.")
-
-    walls_union = unary_union(wall_polys)
-    if not walls_union.is_valid:
-        walls_union = walls_union.buffer(0)
-    clean_walls = []
-    for p in extract_polys(walls_union):
-        holes = [r for r in p.interiors if Polygon(r).area >= 0.05]
-        cp = Polygon(p.exterior, holes).simplify(0.02, preserve_topology=True)
-        if not cp.is_valid:
-            cp = cp.buffer(0)
-        clean_walls.extend(extract_polys(cp))
-    if clean_walls:
-        walls_union = unary_union(clean_walls)
-
-    # Window & slider assemblies (sill, header, frame, glass — placed cleanly without breaking walls)
-    win_sills = []
-    win_headers = []
-    win_frames = []
-    win_glass = []
-    window_count = 0
-
-    if window_lines:
-        win_raw = unary_union([ln.buffer(0.06, cap_style=2, join_style=2) for ln in window_lines])
-        for cluster in extract_polys(win_raw):
-            length, thick = rect_dims(cluster)
-            if 0.55 <= length <= 4.5 and thick <= 0.45:
-                mrr = cluster.minimum_rotated_rectangle
-                window_count += 1
-                is_slider = length > 1.85
-                sill_h = 0.0 if is_slider else 0.90
-                head_h = 2.15 if is_slider else 2.10
-
-                if sill_h > 0:
-                    win_sills.append(mrr)
-                win_headers.append((mrr, head_h))
-
-                frame_poly = mrr.buffer(-0.012, join_style=2)
-                glass_poly = mrr.buffer(-0.042, join_style=2)
-                if not frame_poly.is_empty:
-                    win_frames.append((frame_poly, sill_h, head_h))
-                if not glass_poly.is_empty:
-                    win_glass.append((glass_poly, sill_h + 0.04, head_h - 0.04))
-
-    # Door leaves directly from exact vector segments (deduplicated)
-    door_polys = []
-    if door_leaf_lines:
-        door_raw = unary_union([ln.buffer(0.02, cap_style=2, join_style=2) for ln in door_leaf_lines])
-        for dp in extract_polys(door_raw):
-            length, thick = rect_dims(dp)
-            if 0.62 <= length <= 1.30 and thick <= 0.12:
-                door_polys.append(dp.minimum_rotated_rectangle)
-
-    wall_meshes = extrude_list(extract_polys(walls_union), 0.0, wall_height, [242, 238, 230, 255])
-    sill_meshes = extrude_list(win_sills, 0.0, 0.90, [242, 238, 230, 255])
-    header_meshes = []
-    for poly, head_h in win_headers:
-        header_meshes.extend(extrude_list(extract_polys(poly), head_h, wall_height, [242, 238, 230, 255]))
-
-    frame_meshes = []
-    for poly, z0, z1 in win_frames:
-        frame_meshes.extend(extrude_list(extract_polys(poly), z0, z0 + 0.045, [45, 50, 58, 255]))
-        frame_meshes.extend(extrude_list(extract_polys(poly), z1 - 0.045, z1, [45, 50, 58, 255]))
-        rim = poly.difference(poly.buffer(-0.032, join_style=2))
-        frame_meshes.extend(extrude_list(extract_polys(rim), z0, z1, [45, 50, 58, 255]))
-
-    glass_meshes = []
-    for poly, z0, z1 in win_glass:
-        glass_meshes.extend(extrude_list(extract_polys(poly), z0, z1, [140, 200, 230, 120]))
-
-    door_meshes = extrude_list(door_polys, 0.0, 2.10, [138, 86, 52, 255])
-
-    combined_walls = trimesh.util.concatenate(wall_meshes + sill_meshes + header_meshes)
-    bounds = combined_walls.bounds
-    min_x, min_y, min_z = bounds[0]
-    max_x, max_y, max_z = bounds[1]
-    width_m = float(max_x - min_x)
-    depth_m = float(max_y - min_y)
-    cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
-
-    room_labels = extract_room_labels(page, scale, page_h, cx, cy)
-
-    # Crisp orthogonal main floor slab with recessed sunk zones cut out cleanly
-    sunk_all = toilet_floors + wash_floors + sitout_floors
-    solid_footprint = box(min_x, min_y, max_x, max_y)
-    if sunk_all:
-        main_floor_geom = solid_footprint.difference(unary_union(sunk_all))
-    else:
-        main_floor_geom = solid_footprint
-
-    # Extrude main floor (-0.25m to 0.00m) and physically recessed sunk slabs
-    main_floor_meshes = extrude_list(extract_polys(main_floor_geom), -0.25, 0.0, [214, 192, 162, 255])
-    toilet_meshes = extrude_list(toilet_floors, -0.25, -0.05, [218, 226, 232, 255])
-    wash_meshes = extrude_list(wash_floors, -0.25, -0.20, [202, 218, 228, 255])
-    wet_floor_meshes = toilet_meshes + wash_meshes
-    sitout_floor_meshes = extrude_list(sitout_floors, -0.25, -0.15, [190, 185, 178, 255])
-
-    scene = trimesh.Scene()
-
-    def add_group(meshes, name):
-        if not meshes:
-            return
-        comb = trimesh.util.concatenate(meshes)
-        comb.apply_translation([-cx, -cy, 0.0])
-        scene.add_geometry(comb, node_name=name)
-
-    add_group(wall_meshes + sill_meshes + header_meshes, "Walls_Plaster")
-    add_group(frame_meshes, "Window_Frames")
-    add_group(glass_meshes, "Window_Glass")
-    add_group(door_meshes, "Doors_Wood")
-    add_group(main_floor_meshes, "Floor_Main")
-    add_group(wet_floor_meshes, "Floor_Wet")
-    add_group(sitout_floor_meshes, "Floor_Sitout")
-
-    glb_bytes = scene.export(file_type="glb")
-
-    audit = {
-        "width_m": width_m,
-        "depth_m": depth_m,
-        "height_m": wall_height,
-        "windows_detected": window_count,
-        "doors_detected": len(door_polys),
-        "rooms_labeled": len(room_labels),
-        "effective_scale_1_to": scale / PT_TO_METERS,
-    }
-    return glb_bytes, audit, room_labels
+    return build_3d_scene_from_geometry(
+        rcc_polygons,
+        masonry_lines,
+        toilet_floors,
+        wash_floors,
+        sitout_floors,
+        wall_height,
+        line_thickness,
+        seal_radius,
+        scale / PT_TO_METERS,
+        lambda cx, cy: extract_room_labels(page, scale, page_w, page_h, cx, cy),
+        window_lines=window_lines,
+        door_leaf_lines=door_leaf_lines,
+        slab_thickness=slab_thickness,
+        ext_opening_pct=ext_opening_pct,
+        int_opening_pct=int_opening_pct,
+    )
 
 
+def parse_dxf_to_3d(
+    file_bytes: bytes,
+    wall_height: float,
+    line_thickness: float,
+    seal_radius: float,
+    max_wall_thick: float,
+    selected_walls: str,
+    selected_sunk_05: str,
+    selected_sunk_15: str,
+    selected_sunk_20: str,
+    selected_windows: str = "",
+    selected_doors: str = "",
+    slab_thickness: float = 0.15,
+    ext_opening_pct: float = 18.0,
+    int_opening_pct: float = 12.0,
+):
+    if ezdxf is None:
+        raise ValueError("ezdxf is not installed. Run: pip install ezdxf")
+
+    def clean_lyr_set(s):
+        return {x.replace("DXF | ", "").strip() for x in s.split("||") if x.strip()}
+
+    wall_layers = clean_lyr_set(selected_walls)
+    sunk05_layers = clean_lyr_set(selected_sunk_05)
+    sunk15_layers = clean_lyr_set(selected_sunk_15)
+    sunk20_layers = clean_lyr_set(selected_sunk_20)
+
+    with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = tmp.name
+
+    try:
+        doc = ezdxf.readfile(tmp_path)
+        msp = doc.modelspace()
+
+        insunits = doc.header.get("$INSUNITS", 0)
+        unit_scale = {1: 0.0254, 2: 0.3048, 4: 0.001, 5: 0.01, 6: 1.0}.get(insunits, 0.001)
+
+        rcc_polygons, masonry_lines = [], []
+        toilet_floors, wash_floors, sitout_floors = [], [], []
+        names, dims = [], []
+
+        for e in msp:
+            etype = e.dxftype()
+            lyr = e.dxf.layer
+
+            if etype in ("TEXT", "MTEXT"):
+                raw = e.dxf.text if etype == "TEXT" else e.plain_text()
+                upper = " ".join(raw.upper().split())
+                if not upper:
+                    continue
+                pos = e.dxf.insert
+                mx, my = pos.x * unit_scale, pos.y * unit_scale
+                dim_str, rem = parse_dimension_text(upper)
+                if dim_str:
+                    dims.append({"text": dim_str, "x": mx, "y": my, "used": False})
+                    for kw in ROOM_KEYWORDS:
+                        if kw in rem:
+                            names.append({"name": "Walk-In" if "WALK" in kw else kw.title(), "x": mx, "y": my})
+                            break
+                    continue
+                if "DUCT" in upper or "WIDE" in upper or "SUNK" in upper:
+                    continue
+                for kw in ROOM_KEYWORDS:
+                    if kw == upper or (kw in upper and len(upper) <= len(kw) + 6):
+                        names.append({"name": "Walk-In" if "WALK" in kw else kw.title(), "x": mx, "y": my})
+                        break
+                continue
+
+            in_wall = lyr in wall_layers
+            in_s05 = lyr in sunk05_layers
+            in_s15 = lyr in sunk15_layers
+            in_s20 = lyr in sunk20_layers
+            if not (in_wall or in_s05 or in_s15 or in_s20):
+                continue
+
+            if etype == "LINE":
+                p1, p2 = e.dxf.start, e.dxf.end
+                ln = LineString([(p1.x * unit_scale, p1.y * unit_scale), (p2.x * unit_scale, p2.y * unit_scale)])
+                if in_wall and ln.length >= 0.08:
+                    masonry_lines.append(ln)
+            elif etype == "LWPOLYLINE":
+                pts = [(p[0] * unit_scale, p[1] * unit_scale) for p in e.get_points()]
+                if len(pts) < 2:
+                    continue
+                if e.closed and len(pts) >= 3:
+                    poly = Polygon(pts)
+                    if not poly.is_valid:
+                        poly = poly.buffer(0)
+                    for p in extract_polys(poly):
+                        if in_s05 and p.area > 0.4:
+                            toilet_floors.append(p)
+                        elif in_s15 and p.area > 0.4:
+                            sitout_floors.append(p)
+                        elif in_s20 and p.area > 0.4:
+                            wash_floors.append(p)
+                        elif in_wall:
+                            if is_real_wall(p, max_wall_thick):
+                                rcc_polygons.append(p)
+                            else:
+                                masonry_lines.append(LineString(list(p.exterior.coords)))
+                elif in_wall:
+                    ln = LineString(pts)
+                    if ln.length >= 0.08:
+                        masonry_lines.append(ln)
+
+        return build_3d_scene_from_geometry(
+            rcc_polygons,
+            masonry_lines,
+            toilet_floors,
+            wash_floors,
+            sitout_floors,
+            wall_height,
+            line_thickness,
+            seal_radius,
+            1.0 / unit_scale,
+            lambda cx, cy: match_names_and_dims(names, dims, cx, cy),
+            slab_thickness=slab_thickness,
+            ext_opening_pct=ext_opening_pct,
+            int_opening_pct=int_opening_pct,
+        )
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+# ===================== API ROUTES =====================
 @app.post("/inspect")
 async def inspect_file(file: UploadFile = File(...)):
     try:
         content = await file.read()
-        info = inspect_pdf(content)
+        fname = (file.filename or "").lower()
+        info = inspect_dxf(content) if fname.endswith(".dxf") else inspect_pdf(content)
         return JSONResponse({"status": "ok", "info": info})
     except Exception as e:
         return JSONResponse({"status": "error", "message": str(e)}, status_code=400)
@@ -462,24 +1046,56 @@ def get_preview():
 async def convert_file(
     file: UploadFile = File(...),
     wall_height: float = Form(3.0),
-    pdf_scale: float = Form(34.09),
+    pdf_scale: float = Form(100.0),
     custom_m_per_pt: float = Form(0.0),
     line_thickness: float = Form(0.04),
     seal_radius: float = Form(0.045),
-    max_wall_thick: float = Form(0.55),
+    max_wall_thick: float = Form(1.50),
+    slab_thickness: float = Form(0.15),
+    ext_opening_pct: float = Form(18.0),
+    int_opening_pct: float = Form(12.0),
+    num_floors: int = Form(1),
+    contingency_pct: float = Form(3.0),
+    gst_pct: float = Form(18.0),
+    include_provisional: int = Form(1),
+    flats_per_floor: int = Form(0),
     selected_walls: str = Form(""),
     selected_windows: str = Form(""),
     selected_doors: str = Form(""),
+    selected_sunk_05: str = Form(""),
+    selected_sunk_15: str = Form(""),
+    selected_sunk_20: str = Form(""),
 ):
     try:
         content = await file.read()
-        glb_bytes, audit, room_labels = parse_pdf_to_3d(
-            content, wall_height, pdf_scale, custom_m_per_pt,
-            line_thickness, seal_radius, max_wall_thick,
-            selected_walls, selected_windows, selected_doors
-        )
+        fname = (file.filename or "").lower()
+        if fname.endswith(".dxf"):
+            glb_bytes, audit, room_labels, boq_report = parse_dxf_to_3d(
+                content, wall_height, line_thickness, seal_radius, max_wall_thick,
+                selected_walls, selected_sunk_05, selected_sunk_15, selected_sunk_20,
+                selected_windows, selected_doors,
+                slab_thickness, ext_opening_pct, int_opening_pct,
+            )
+        else:
+            glb_bytes, audit, room_labels, boq_report = parse_pdf_to_3d(
+                content, wall_height, pdf_scale, custom_m_per_pt,
+                line_thickness, seal_radius, max_wall_thick,
+                selected_walls, selected_sunk_05, selected_sunk_15, selected_sunk_20,
+                selected_windows, selected_doors,
+                slab_thickness, ext_opening_pct, int_opening_pct,
+            )
         LATEST_GLB["bytes"] = glb_bytes
-        return JSONResponse({"status": "ok", "audit": audit, "room_labels": room_labels})
+        LATEST_GLB["labels"] = room_labels
+        LATEST_GLB["audit"] = audit
+        recalculate_boq_totals(boq_report, num_floors=num_floors, contingency_pct=contingency_pct, gst_pct=gst_pct, include_provisional=(include_provisional != 0), single_unit=(include_provisional == 2))
+        boq_report["meta"]["project_name"] = os.path.splitext(file.filename or "Typical Floor")[0]
+        LATEST_GLB["boq"] = boq_report
+        return JSONResponse({
+            "status": "ok",
+            "audit": audit,
+            "room_labels": room_labels,
+            "boq": boq_report,
+        })
     except Exception as e:
         return JSONResponse({"status": "error", "message": str(e)}, status_code=400)
 
@@ -491,16 +1107,264 @@ def get_model():
     return Response(content=LATEST_GLB["bytes"], media_type="model/gltf-binary")
 
 
+@app.get("/boq.csv")
+def get_boq_csv():
+    if not LATEST_GLB.get("boq"):
+        return Response(content="Render a 3D model first to generate BOQ.", status_code=404)
+    return Response(
+        content=ind_boq_csv(LATEST_GLB["boq"]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="arch3d_industrial_boq.csv"'},
+    )
+
+
+@app.get("/boq.xlsx")
+def get_boq_xlsx():
+    if not LATEST_GLB.get("boq"):
+        return Response(content="Render a 3D model first to generate BOQ.", status_code=404)
+    try:
+        return Response(
+            content=boq_to_xlsx_bytes(LATEST_GLB["boq"]),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="arch3d_industrial_boq.xlsx"'},
+        )
+    except Exception as e:
+        return Response(content=str(e), status_code=500)
+
+
+@app.get("/boq-report.html", response_class=HTMLResponse)
+def get_boq_printable():
+    if not LATEST_GLB.get("boq"):
+        return HTMLResponse("<h3>Render a 3D model first to generate the BOQ report.</h3>", status_code=404)
+    return HTMLResponse(boq_to_printable_html(LATEST_GLB["boq"]))
+
+
+@app.post("/boq/recalc")
+def recalc_boq(payload: dict = Body(...)):
+    if not LATEST_GLB.get("boq"):
+        return JSONResponse({"status": "error", "message": "No BOQ generated yet."}, status_code=404)
+    updated = recalculate_boq_totals(
+        LATEST_GLB["boq"],
+        rates_override=payload.get("rates"),
+        num_floors=payload.get("num_floors"),
+        contingency_pct=payload.get("contingency_pct"),
+        gst_pct=payload.get("gst_pct"),
+        include_provisional=payload.get("include_provisional"),
+        single_unit=payload.get("single_unit"),
+        use_labeled_carpet=payload.get("use_labeled_carpet"),
+    )
+    LATEST_GLB["boq"] = updated
+    return JSONResponse({"status": "ok", "boq": updated})
+
+
+@app.get("/share.html")
+def export_client_html(wall_color: str = "#f5f1e8", floor_style: str = "oak"):
+    if not LATEST_GLB["bytes"]:
+        return Response(content="Render a 3D model first.", status_code=404)
+
+    glb_b64 = base64.b64encode(LATEST_GLB["bytes"]).decode("ascii")
+    labels_json = json.dumps(LATEST_GLB.get("labels", []))
+    safe_wall = wall_color if re.match(r"^#[0-9a-fA-F]{6}$", wall_color) else "#f5f1e8"
+    safe_floor = floor_style if floor_style in ("oak", "tile", "marble") else "oak"
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Interactive 3D Apartment Walkthrough</title>
+<style>
+  body {{ margin: 0; overflow: hidden; font-family: 'Segoe UI', system-ui, sans-serif; background: #f1f5f9; }}
+  #bar {{ position: fixed; top: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; background: rgba(15,23,42,0.88); padding: 8px 12px; border-radius: 10px; z-index: 10; box-shadow: 0 6px 20px rgba(0,0,0,0.25); }}
+  button {{ background: #334155; color: #fff; border: none; padding: 7px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }}
+  button:hover {{ background: #0284c7; }}
+  button.on {{ background: #0284c7; }}
+</style>
+<script type="importmap">
+{{
+  "imports": {{
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  }}
+}}
+</script>
+</head>
+<body>
+<div id="bar">
+  <button id="lblBtn" class="on">Labels: ON</button>
+  <button id="topBtn">Top View</button>
+  <button id="isoBtn">3D Iso</button>
+  <button id="skyBtn">Sky: Daylight</button>
+</div>
+<script type="module">
+  import * as THREE from 'three';
+  import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
+  import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
+
+  const GLB_B64 = "{glb_b64}";
+  const ROOM_LABELS = {labels_json};
+  const WALL_COLOR = "{safe_wall}";
+  const FLOOR_STYLE = "{safe_floor}";
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xf1f5f9);
+  const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.1, 1000);
+  camera.position.set(22, 26, 24);
+  const renderer = new THREE.WebGLRenderer({{ antialias: true }});
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+  document.body.appendChild(renderer.domElement);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xe2e8f0, 0.95));
+  const sun = new THREE.DirectionalLight(0xfff8eb, 1.35);
+  sun.position.set(28, 45, 22); sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.camera.left = -45; sun.shadow.camera.right = 45;
+  sun.shadow.camera.top = 45; sun.shadow.camera.bottom = -45;
+  sun.shadow.bias = -0.0002; sun.shadow.normalBias = 0.04;
+  scene.add(sun);
+
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(240, 240),
+    new THREE.MeshStandardMaterial({{ color: 0xe2e8f0, roughness: 0.95 }})
+  );
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -0.26; ground.receiveShadow = true;
+  scene.add(ground);
+
+  function makeWoodTexture() {{
+    const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+    const g = c.getContext('2d'); g.fillStyle = '#c8a882'; g.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 8; i++) {{
+      const s = (i % 3) * 7 - 7;
+      g.fillStyle = `rgb(${{202+s}},${{168+s}},${{128+s}})`;
+      g.fillRect(0, i * 64, 512, 62);
+    }}
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(0.35, 0.35); t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }}
+  function makeTileTexture(bg, grout, n) {{
+    const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+    const g = c.getContext('2d'); g.fillStyle = bg; g.fillRect(0, 0, 512, 512);
+    g.strokeStyle = grout; g.lineWidth = 3;
+    for (let i = 0; i <= n; i++) {{
+      const p = i * (512 / n);
+      g.beginPath(); g.moveTo(p, 0); g.lineTo(p, 512); g.stroke();
+      g.beginPath(); g.moveTo(0, p); g.lineTo(512, p); g.stroke();
+    }}
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(0.5, 0.5); t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }}
+  function applyWorldUVs(mesh) {{
+    const pos = mesh.geometry.attributes.position; if (!pos) return;
+    const uvs = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {{ uvs[i*2] = pos.getX(i); uvs[i*2+1] = pos.getY(i); }}
+    mesh.geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }}
+
+  const mainTex = FLOOR_STYLE === 'oak' ? makeWoodTexture() : (FLOOR_STYLE === 'tile' ? makeTileTexture('#ebe6dd','#cfc8bc',4) : makeTileTexture('#f1f3f5','#dce1e6',2));
+  const wetTex = makeTileTexture('#dce6ec', '#b5c4ce', 6);
+  const deckTex = makeTileTexture('#b8afa4', '#8e857a', 5);
+
+  const labelGroup = new THREE.Group();
+  ROOM_LABELS.forEach(l => {{
+    const c = document.createElement('canvas'); c.width = 360; c.height = 110;
+    const g = c.getContext('2d');
+    g.fillStyle = 'rgba(15,23,42,0.84)'; g.beginPath(); g.roundRect(8,8,344,94,18); g.fill();
+    g.strokeStyle = 'rgba(56,189,248,0.85)'; g.lineWidth = 3; g.stroke();
+    g.fillStyle = '#fff'; g.font = 'bold 28px Segoe UI, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(l.name.toUpperCase(), 180, l.dim ? 40 : 56);
+    if (l.dim) {{ g.fillStyle = '#38bdf8'; g.font = '600 22px Segoe UI, sans-serif'; g.fillText(l.dim, 180, 76); }}
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({{ map: tex, transparent: true, depthTest: false }}));
+    sp.scale.set(2.15, 0.66, 1); sp.position.set(l.x, 1.85, -l.y); sp.renderOrder = 500;
+    labelGroup.add(sp);
+  }});
+  scene.add(labelGroup);
+
+  const binStr = atob(GLB_B64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+
+  let modelSpan = 25;
+  new GLTFLoader().parse(bytes.buffer, '', (gltf) => {{
+    const m = gltf.scene; m.rotation.x = -Math.PI / 2;
+    m.traverse((c) => {{
+      if (!c.isMesh) return;
+      c.geometry.computeVertexNormals();
+      const tag = (c.name + ' ' + (c.parent ? c.parent.name : '')).toLowerCase();
+      if (tag.includes('walls_plaster')) {{
+        c.material = new THREE.MeshStandardMaterial({{ color: WALL_COLOR, roughness: 0.88, metalness: 0.02, flatShading: true }});
+        c.castShadow = true; c.receiveShadow = true;
+      }} else if (tag.includes('window_frames')) {{
+        c.material = new THREE.MeshStandardMaterial({{ color: 0x334155, roughness: 0.4, metalness: 0.4, flatShading: true }});
+        c.castShadow = true; c.receiveShadow = true;
+      }} else if (tag.includes('window_glass')) {{
+        c.material = new THREE.MeshStandardMaterial({{
+          color: 0x0ea5e9, transparent: true, opacity: 0.36,
+          roughness: 0.08, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide
+        }});
+        c.renderOrder = 200;
+      }} else if (tag.includes('doors_wood')) {{
+        c.material = new THREE.MeshStandardMaterial({{ color: 0x8b5a2b, roughness: 0.55, flatShading: true }});
+        c.castShadow = true; c.receiveShadow = true;
+      }} else if (tag.includes('floor_main')) {{
+        applyWorldUVs(c);
+        c.material = new THREE.MeshStandardMaterial({{ map: mainTex, roughness: 0.65, flatShading: true }});
+        c.receiveShadow = true;
+      }} else if (tag.includes('floor_wet')) {{
+        applyWorldUVs(c);
+        c.material = new THREE.MeshStandardMaterial({{ map: wetTex, roughness: 0.35, flatShading: true }});
+        c.receiveShadow = true;
+      }} else if (tag.includes('floor_sitout')) {{
+        applyWorldUVs(c);
+        c.material = new THREE.MeshStandardMaterial({{ map: deckTex, roughness: 0.82, flatShading: true }});
+        c.receiveShadow = true;
+      }}
+    }});
+    scene.add(m);
+    const box3 = new THREE.Box3().setFromObject(m);
+    const size = box3.getSize(new THREE.Vector3());
+    modelSpan = Math.max(size.x, size.z, 15);
+    camera.position.set(modelSpan * 0.7, modelSpan * 0.85, modelSpan * 0.75);
+    controls.target.set(0, 0, 0);
+  }});
+
+  let showL = true, day = true;
+  document.getElementById('lblBtn').onclick = (e) => {{ showL = !showL; labelGroup.visible = showL; e.target.innerText = showL ? 'Labels: ON' : 'Labels: OFF'; e.target.classList.toggle('on', showL); }};
+  document.getElementById('topBtn').onclick = () => {{ camera.position.set(0, modelSpan * 1.25, 0.01); controls.target.set(0, 0, 0); }};
+  document.getElementById('isoBtn').onclick = () => {{ camera.position.set(modelSpan * 0.7, modelSpan * 0.85, modelSpan * 0.75); controls.target.set(0, 0, 0); }};
+  document.getElementById('skyBtn').onclick = (e) => {{ day = !day; scene.background = new THREE.Color(day ? 0xf1f5f9 : 0x0f172a); ground.material.color.setHex(day ? 0xe2e8f0 : 0x1e293b); e.target.innerText = day ? 'Sky: Daylight' : 'Sky: Night'; }};
+  window.addEventListener('resize', () => {{ camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); }});
+  (function anim() {{ requestAnimationFrame(anim); controls.update(); renderer.render(scene, camera); }})();
+</script>
+</body>
+</html>"""
+
+    return Response(
+        content=html,
+        media_type="text/html",
+        headers={"Content-Disposition": 'attachment; filename="client_3d_view.html"'},
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>Arch3D Exact Studio v1.9</title>
+<title>Arch3D Exact Studio v2.1 + BOQ</title>
 <style>
   body { margin: 0; font-family: 'Segoe UI', system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; height: 100vh; overflow: hidden; }
-  #sidebar { width: 380px; padding: 16px; background: #1e293b; border-right: 1px solid #334155; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+  #sidebar { width: 390px; padding: 16px; background: #1e293b; border-right: 1px solid #334155; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
   h2 { margin: 0; font-size: 18px; color: #38bdf8; }
   label { font-size: 11px; color: #94a3b8; display: block; margin-bottom: 3px; text-transform: uppercase; letter-spacing: 0.4px; }
   input, select, button { width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; box-sizing: border-box; font-size: 13px; }
@@ -511,27 +1375,43 @@ def index():
   button.warn { background: #d97706; }
   button.active-tool { background: #ea580c !important; color: #fff; }
   #audit, #layerBox { background: #0f172a; padding: 10px; border-radius: 6px; font-size: 12px; line-height: 1.5; border: 1px solid #334155; max-height: 220px; overflow-y: auto; }
-  #main { flex: 1; display: flex; flex-direction: column; position: relative; }
+  #main { flex: 1; display: flex; flex-direction: column; position: relative; min-width: 0; }
   #tabs { display: flex; justify-content: space-between; align-items: center; background: #1e293b; border-bottom: 1px solid #334155; padding-right: 12px; }
   .tab-group { display: flex; }
   .tab { padding: 11px 18px; cursor: pointer; font-size: 13px; font-weight: 600; color: #94a3b8; border-bottom: 2px solid transparent; }
   .tab.active { color: #38bdf8; border-bottom-color: #38bdf8; background: #0f172a; }
   .view-tools { display: flex; gap: 6px; }
   .view-tools button { width: auto; padding: 5px 10px; font-size: 11px; background: #334155; }
-  #view2d, #view3d { flex: 1; position: relative; overflow: auto; }
-  #view2d { display: none; background: #0b1120; text-align: center; padding: 10px; }
+  #view2d, #view3d, #viewBoq { flex: 1; position: relative; overflow: auto; }
+  #view2d, #viewBoq { display: none; background: #0b1120; padding: 16px; }
+  #view2d { text-align: center; }
   #calCanvas { cursor: crosshair; border: 1px solid #334155; max-width: 100%; }
   #calBar { background: #1e293b; padding: 8px 12px; border-radius: 6px; margin-bottom: 8px; display: inline-flex; gap: 10px; align-items: center; font-size: 12px; }
   #calBar input { width: 85px; padding: 5px; }
   #calBar button { width: auto; padding: 6px 12px; }
   #measureHud { display: none; position: absolute; top: 14px; left: 14px; background: rgba(15, 23, 42, 0.92); color: #f8fafc; padding: 10px 14px; border-radius: 8px; border: 1px solid #f97316; font-size: 13px; line-height: 1.5; z-index: 20; pointer-events: none; box-shadow: 0 4px 14px rgba(0,0,0,0.3); }
   a.dl { display: none; text-align: center; background: #16a34a; color: #fff; text-decoration: none; padding: 9px; border-radius: 6px; font-weight: 600; font-size: 13px; }
+  a.share { display: none; text-align: center; background: #0d9488; color: #fff; text-decoration: none; padding: 9px; border-radius: 6px; font-weight: 600; font-size: 13px; }
+  a.share:hover { background: #0f766e; }
+  a.boq-dl { display: none; text-align: center; background: #7c3aed; color: #fff; text-decoration: none; padding: 9px; border-radius: 6px; font-weight: 600; font-size: 13px; }
+  a.boq-dl:hover { background: #6d28d9; }
   .layer-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; font-family: monospace; font-size: 11px; border-bottom: 1px solid #1e293b; padding-bottom: 4px; }
-  .layer-name { display: flex; align-items: center; gap: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 225px; }
-  .role-sel { width: 88px; padding: 3px 4px; font-size: 11px; background: #1e293b; border: 1px solid #475569; border-radius: 4px; color: #e2e8f0; }
+  .layer-name { display: flex; align-items: center; gap: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 215px; }
+  .role-sel { width: 108px; padding: 3px 4px; font-size: 11px; background: #1e293b; border: 1px solid #475569; border-radius: 4px; color: #e2e8f0; }
   .swatch { width: 11px; height: 11px; border-radius: 2px; border: 1px solid #64748b; display: inline-block; flex-shrink: 0; }
   .row { display: flex; gap: 8px; }
   .row > div { flex: 1; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  .kpi-card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px; }
+  .kpi-lbl { font-size: 11px; color: #94a3b8; text-transform: uppercase; }
+  .kpi-val { font-size: 20px; font-weight: 700; color: #38bdf8; margin-top: 4px; }
+  .kpi-sub { font-size: 11px; color: #cbd5e1; margin-top: 2px; }
+  table.boq-tbl { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; font-size: 13px; }
+  table.boq-tbl th { background: #0f172a; color: #38bdf8; text-align: left; padding: 10px 12px; border-bottom: 1px solid #334155; font-size: 12px; text-transform: uppercase; }
+  table.boq-tbl td { padding: 9px 12px; border-bottom: 1px solid #334155; color: #e2e8f0; }
+  table.boq-tbl tr:hover td { background: #26354d; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .cat-pill { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; background: #334155; color: #f8fafc; }
 </style>
 <script type="importmap">
 {
@@ -544,21 +1424,61 @@ def index():
 </head>
 <body>
   <div id="sidebar">
-    <h2>Arch3D Exact Studio v1.9</h2>
+    <h2>Arch3D Exact Studio v2.1</h2>
     <div>
-      <label>Upload Vector Layout PDF</label>
-      <input type="file" id="cadFile" accept=".pdf" />
+      <label>Upload Vector Layout (.PDF or .DXF)</label>
+      <input type="file" id="cadFile" accept=".pdf,.dxf" />
     </div>
     <button class="sec" id="inspectBtn">1. Inspect Layers &amp; 2D Preview</button>
     <div id="layerBox" style="display:none;"></div>
     <div class="row">
       <div>
         <label>PDF Scale (1:X)</label>
-        <input type="number" id="pdfScale" value="34.09" step="0.01" />
+        <input type="number" id="pdfScale" value="100" step="0.01" />
       </div>
       <div>
         <label>Wall Height (m)</label>
         <input type="number" id="wallHeight" value="3.0" step="0.1" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Slab Thick (m)</label>
+        <input type="number" id="slabThick" value="0.15" step="0.01" />
+      </div>
+      <div>
+        <label>Ext Open Ded (%)</label>
+        <input type="number" id="extOpenPct" value="18" step="1" />
+      </div>
+      <div>
+        <label>Int Open Ded (%)</label>
+        <input type="number" id="intOpenPct" value="12" step="1" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Typical Floors</label>
+        <input type="number" id="numFloors" value="1" min="1" step="1" />
+      </div>
+      <div>
+        <label>Contingency (%)</label>
+        <input type="number" id="contPct" value="3" step="0.5" />
+      </div>
+      <div>
+        <label>GST (%)</label>
+        <input type="number" id="gstPct" value="18" step="1" />
+      </div>
+    </div>
+    <div class="row" id="boqModeWrap">
+      <div>
+        <label>BOQ Estimate Mode</label>
+        <select id="boqMode" onchange="if(typeof recalcBOQ==='function') recalcBOQ();">
+          <option value="1" selected>Full Floor Plan (Turnkey: Civil + Doors/MEP)</option>
+                    <option value="1" selected>Full Floor Plan (Turnkey: Civil + Doors/MEP)</option>
+          <option value="2">Single Flat / Unit (No Lifts, 50% Facade)</option>
+          <option value="3">Single Flat (Labeled Rooms Carpet, No Lifts)</option>
+          <option value="0">Civil &amp; Core Finishes Only</option>
+        </select>
       </div>
     </div>
     <div class="row">
@@ -575,10 +1495,17 @@ def index():
         </select>
       </div>
     </div>
-    <div id="calStatus" style="font-size:11px;color:#4ade80;">Exact Scale Ready (1:34.09) — or re-calibrate in 2D Tab.</div>
-    <button id="runBtn">2. Render Exact 3D Apartment</button>
-    <a id="dlBtn" class="dl" href="/model.glb" download="exact_apartment.glb">Download Exact .GLB</a>
-    <div id="audit">Upload <b>unit plan.pdf</b> → Click <b>1. Inspect</b> → Click <b>2. Render Exact 3D Apartment</b>.</div>
+    <div id="calStatus" style="font-size:11px;color:#4ade80;">Ready — calibrate exact scale in 2D Tab if needed.</div>
+    <button id="runBtn">2. Render 3D &amp; Generate BOQ</button>
+    <div class="row">
+      <a id="dlBtn" class="dl" href="/model.glb" download="exact_apartment.glb">Download .GLB</a>
+      <a id="boqDlBtn" class="boq-dl" href="/boq.csv" download="arch3d_boq_report.csv">Download BOQ (.CSV)</a>
+    </div>
+    <div class="row">
+      <a id="shareBtn" class="share" href="/share.html" download="client_3d_view.html">Share Client 3D (.HTML)</a>
+      <button class="sec" id="openClientBtn" style="display:none;">Open Client 3D Tab</button>
+    </div>
+    <div id="audit">Upload <b>.pdf</b> or <b>.dxf</b> → Click <b>1. Inspect</b> → Click <b>2. Render 3D &amp; Generate BOQ</b>.</div>
   </div>
 
   <div id="main">
@@ -586,6 +1513,7 @@ def index():
       <div class="tab-group">
         <div class="tab" id="tab2d">2D PDF Scale Calibrator</div>
         <div class="tab active" id="tab3d">3D Exact Studio</div>
+        <div class="tab" id="tabBoq">BOQ Estimation Report</div>
       </div>
       <div class="view-tools">
         <button id="labelsBtn" class="active-tool">Room Labels: ON</button>
@@ -609,6 +1537,11 @@ def index():
     <div id="view3d">
       <div id="measureHud"></div>
     </div>
+    <div id="viewBoq">
+      <div id="boqContainer" style="max-width:1100px;margin:0 auto;">
+        <p style="color:#94a3b8;">Render a 3D model first to view the automated BOQ report here.</p>
+      </div>
+    </div>
   </div>
 
 <script type="module">
@@ -618,24 +1551,135 @@ def index():
 
   const tab2d = document.getElementById('tab2d');
   const tab3d = document.getElementById('tab3d');
+  const tabBoq = document.getElementById('tabBoq');
   const view2d = document.getElementById('view2d');
   const view3d = document.getElementById('view3d');
+  const viewBoq = document.getElementById('viewBoq');
   const measureHud = document.getElementById('measureHud');
 
   function showTab(mode) {
+    [tab2d, tab3d, tabBoq].forEach(t => t.classList.remove('active'));
+    [view2d, view3d, viewBoq].forEach(v => v.style.display = 'none');
     if (mode === '2d') {
-      tab2d.classList.add('active'); tab3d.classList.remove('active');
-      view2d.style.display = 'block'; view3d.style.display = 'none';
+      tab2d.classList.add('active'); view2d.style.display = 'block';
+    } else if (mode === 'boq') {
+      tabBoq.classList.add('active'); viewBoq.style.display = 'block';
     } else {
-      tab3d.classList.add('active'); tab2d.classList.remove('active');
-      view3d.style.display = 'block'; view2d.style.display = 'none';
+      tab3d.classList.add('active'); view3d.style.display = 'block';
       resize3D();
     }
   }
   tab2d.onclick = () => showTab('2d');
   tab3d.onclick = () => showTab('3d');
+  tabBoq.onclick = () => showTab('boq');
 
-  // --- Procedural Architectural Textures ---
+  function renderBoqPanel(boq) {
+    if (!boq || !boq.summary) return;
+    const s = boq.summary;
+    const f = s.financials || {};
+    const a = s.assumptions;
+    const fmtInr = (v) => '₹' + Math.round(v || 0).toLocaleString('en-IN');
+
+    const rowsHtml = boq.items.filter(it => it.active !== false).map(it => `
+      <tr>
+        <td style="font-family:monospace;color:#38bdf8;">${it.code}</td>
+        <td><span class="cat-pill">${it.category}</span></td>
+        <td>${it.item} <span style="font-size:10px;padding:1px 5px;border-radius:3px;background:${it.basis==='Thumb-Rule'?'#78350f':'#14532d'};color:${it.basis==='Thumb-Rule'?'#fde68a':'#bbf7d0'};">${it.basis}</span></td>
+        <td>${it.unit}</td>
+        <td class="num">${it.net_qty.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+        <td class="num">${it.procure_qty.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+        <td class="num">${it.total_qty.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+        <td class="num"><input type="number" class="rate-inp" data-code="${it.code}" value="${it.rate}" style="width:82px;text-align:right;padding:4px 6px;font-size:12px;border-color:#0284c7;" /></td>
+        <td class="num" style="color:#4ade80;">${fmtInr(it.amount_total)}</td>
+      </tr>
+    `).join('');
+
+    const matRows = (boq.materials || []).map(m => `
+      <tr>
+        <td>${m.material}</td>
+        <td>${m.unit}</td>
+        <td class="num">${m.qty_1_flr.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+        <td class="num" style="color:#38bdf8;">${m.qty_total.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+      </tr>
+    `).join('');
+
+    document.getElementById('boqContainer').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+        <div>
+          <h2 style="margin:0;">Industrial BOQ &amp; Cost Estimation Report</h2>
+          <div style="font-size:12px;color:#94a3b8;margin-top:3px;">
+            Floors: <b>${s.num_floors}</b> | Height: <b>${a.floor_height_m}m</b> | Slab: <b>${a.slab_thickness_m}m</b> | Cont: <b>${s.contingency_pct}%</b> | GST: <b>${s.gst_pct}%</b> | Rooms Matched: <b>${s.dims_matched}/${s.dims_total}</b>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="recalcRatesBtn" style="width:auto;padding:8px 14px;background:#0284c7;">Recalculate Rates</button>
+          <a href="/boq.xlsx" download="arch3d_industrial_boq.xlsx" style="background:#16a34a;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:600;font-size:13px;">Export Excel (.XLSX)</a>
+          <a href="/boq-report.html" target="_blank" style="background:#d97706;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:600;font-size:13px;">Executive Report (PDF)</a>
+          <a href="/boq.csv" download="arch3d_industrial_boq.csv" style="background:#7c3aed;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:600;font-size:13px;">CSV</a>
+        </div>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-lbl">Gross Slab Area (1 Flr)</div>
+          <div class="kpi-val">${s.gross_slab_sqft.toLocaleString('en-IN')} sq.ft</div>
+          <div class="kpi-sub">${s.gross_slab_sqm} m² (Net: ${s.net_carpet_sqm} m²)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-lbl">Cost / sq.ft (Gross)</div>
+          <div class="kpi-val" style="color:#fbbf24;">${fmtInr(f.cost_per_sqft_gross)}</div>
+          <div class="kpi-sub">Incl. Contingency &amp; GST</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-lbl">1-Floor Grand Total</div>
+          <div class="kpi-val" style="color:#4ade80;">${fmtInr(f.grand_total_1_flr)}</div>
+          <div class="kpi-sub">Direct: ${fmtInr(f.direct_cost_1_flr)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-lbl">Tower Total (${s.num_floors} Flrs)</div>
+          <div class="kpi-val" style="color:#38bdf8;">${fmtInr(f.grand_total_tower)}</div>
+          <div class="kpi-sub">GST (${s.gst_pct}%): ${fmtInr((f.gst_1_flr || 0) * s.num_floors)}</div>
+        </div>
+      </div>
+      <table class="boq-tbl" style="margin-bottom:20px;">
+        <thead>
+          <tr>
+            <th>Code</th><th>Category</th><th>BOQ Line Item &amp; Basis</th><th>Unit</th>
+            <th class="num">Net (1F)</th><th class="num">Procure (1F)</th><th class="num">Total (${s.num_floors}F)</th>
+            <th class="num">Rate (₹)</th><th class="num">Total Amount</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      <h3 style="color:#38bdf8;margin:10px 0 8px 0;">Site Material Procurement Takeoff</h3>
+      <table class="boq-tbl">
+        <thead>
+          <tr><th>Material Description</th><th>Purchase Unit</th><th class="num">Qty (1 Floor)</th><th class="num">Total Tower Qty (${s.num_floors} Flrs)</th></tr>
+        </thead>
+        <tbody>${matRows}</tbody>
+      </table>
+    `;
+
+    document.getElementById('recalcRatesBtn').onclick = async () => {
+      const rates = {};
+      document.querySelectorAll('.rate-inp').forEach(el => { rates[el.dataset.code] = parseFloat(el.value) || 0; });
+      const res = await fetch('/boq/recalc', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          rates,
+          num_floors: parseInt(document.getElementById('numFloors').value) || 1,
+          contingency_pct: parseFloat(document.getElementById('contPct').value) || 0,
+          gst_pct: parseFloat(document.getElementById('gstPct').value) || 0,
+          include_provisional: document.getElementById('boqMode').value !== '0',
+          single_unit: document.getElementById('boqMode').value === '2' || document.getElementById('boqMode').value === '3',
+          use_labeled_carpet: document.getElementById('boqMode').value === '3',
+        })
+      });
+      const d = await res.json();
+      if (d.status === 'ok') renderBoqPanel(d.boq);
+    };
+  }
+
   function makeWoodTexture() {
     const c = document.createElement('canvas'); c.width = 512; c.height = 512;
     const g = c.getContext('2d');
@@ -712,7 +1756,6 @@ def index():
   const wetTileTex = makeTileTexture('#dce6ec', '#b5c4ce', 6);
   const deckTileTex = makeTileTexture('#b8afa4', '#8e857a', 5);
 
-  // --- 2D Calibration ---
   const canvas = document.getElementById('calCanvas');
   const ctx = canvas.getContext('2d');
   let pdfImg = new Image();
@@ -761,12 +1804,10 @@ def index():
     document.getElementById('calStatus').innerHTML = `<span style="color:#4ade80;">LOCKED: ${knownM}m = ${dist_pt.toFixed(1)}pt (1:${equivScale})</span>`;
   };
 
-  // --- Three.js Studio ---
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0xf1f5f9);
-
   const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 1000);
-  camera.position.set(14, 17, 15);
+  camera.position.set(22, 26, 24);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.shadowMap.enabled = true;
@@ -780,28 +1821,27 @@ def index():
   controls.dampingFactor = 0.06;
 
   scene.add(new THREE.HemisphereLight(0xffffff, 0xe2e8f0, 0.95));
-
   const sunLight = new THREE.DirectionalLight(0xfff8eb, 1.35);
-  sunLight.position.set(16, 28, 12);
+  sunLight.position.set(28, 45, 22);
   sunLight.castShadow = true;
   sunLight.shadow.mapSize.width = 2048;
   sunLight.shadow.mapSize.height = 2048;
   sunLight.shadow.camera.near = 2;
-  sunLight.shadow.camera.far = 75;
-  sunLight.shadow.camera.left = -16;
-  sunLight.shadow.camera.right = 16;
-  sunLight.shadow.camera.top = 16;
-  sunLight.shadow.camera.bottom = -16;
+  sunLight.shadow.camera.far = 140;
+  sunLight.shadow.camera.left = -45;
+  sunLight.shadow.camera.right = 45;
+  sunLight.shadow.camera.top = 45;
+  sunLight.shadow.camera.bottom = -45;
   sunLight.shadow.bias = -0.0002;
   sunLight.shadow.normalBias = 0.04;
   scene.add(sunLight);
 
   const bounceLight = new THREE.DirectionalLight(0xdbeafe, 0.45);
-  bounceLight.position.set(-14, 14, -14);
+  bounceLight.position.set(-22, 20, -22);
   scene.add(bounceLight);
 
   const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(120, 120),
+    new THREE.PlaneGeometry(240, 240),
     new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.95 })
   );
   ground.rotation.x = -Math.PI / 2;
@@ -810,6 +1850,7 @@ def index():
   scene.add(ground);
 
   let currentModel = null;
+  let modelSpan = 25;
   let isDaylight = true;
   let showLabels = true;
   const labelGroup = new THREE.Group();
@@ -823,7 +1864,6 @@ def index():
     e.target.classList.toggle('active-tool', showLabels);
   };
 
-  // --- 3D Tape Measure ---
   let measureMode = false;
   let measurePts = [];
   const measureGroup = new THREE.Group();
@@ -856,7 +1896,6 @@ def index():
   renderer.domElement.addEventListener('pointerup', (e) => {
     if (!measureMode || !currentModel) return;
     if (Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) > 5) return;
-
     const rect = renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2(
       ((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -915,11 +1954,11 @@ def index():
     ground.material.color.setHex(isDaylight ? 0xe2e8f0 : 0x1e293b);
     e.target.innerText = isDaylight ? 'Sky: Daylight' : 'Sky: Night';
   };
-  document.getElementById('topBtn').onclick = () => { camera.position.set(0, 25, 0.01); controls.target.set(0, 0, 0); };
-  document.getElementById('isoBtn').onclick = () => { camera.position.set(14, 17, 15); controls.target.set(0, 0, 0); };
+  document.getElementById('topBtn').onclick = () => { camera.position.set(0, modelSpan * 1.25, 0.01); controls.target.set(0, 0, 0); };
+  document.getElementById('isoBtn').onclick = () => { camera.position.set(modelSpan * 0.7, modelSpan * 0.85, modelSpan * 0.75); controls.target.set(0, 0, 0); };
 
   function resize3D() {
-    const w = view3d.clientWidth || window.innerWidth - 380;
+    const w = view3d.clientWidth || window.innerWidth - 390;
     const h = view3d.clientHeight || window.innerHeight - 42;
     camera.aspect = w / h; camera.updateProjectionMatrix();
     renderer.setSize(w, h);
@@ -929,27 +1968,47 @@ def index():
   function animate() { requestAnimationFrame(animate); controls.update(); renderer.render(scene, camera); }
   animate();
 
-  function defaultRole(layerStr) {
+  function defaultRole(layerStr, allLayers) {
+    const u = layerStr.toUpperCase();
+    if (u.startsWith('DXF |')) {
+      if (u.includes('WALL') || u.includes('RCC') || u.includes('COL') || u.includes('SHEAR')) return 'wall';
+      if (u.includes('TOILET') || u.includes('BATH') || u.includes('WC')) return 'sunk_05';
+      if (u.includes('SITOUT') || u.includes('BALC') || u.includes('DECK')) return 'sunk_15';
+      if (u.includes('WASH') || u.includes('UTIL')) return 'sunk_20';
+      return 'ignore';
+    }
     if (layerStr.startsWith('FILL | #007095') || layerStr.startsWith('FILL | #00bfff') ||
-        layerStr.startsWith('STROKE | #00dd36') || layerStr.startsWith('STROKE | #7e00ff')) return 'wall';
-    if (layerStr.startsWith('STROKE | #00ffff | w=0.72') || layerStr.startsWith('STROKE | #0000ff')) return 'ignore';
-    if (layerStr.startsWith('STROKE | #ff007e') || layerStr.startsWith('STROKE | #bf00ff') ||
-        layerStr.startsWith('STROKE | #007095')) return 'ignore';
+        layerStr.startsWith('STROKE | #00dd36') || layerStr.startsWith('STROKE | #7e00ff') ||
+        layerStr.startsWith('FILL | #ff00ff') || layerStr.startsWith('STROKE | #ff00ff | w=0.6') ||
+        layerStr.startsWith('STROKE | #ff0000') || layerStr.startsWith('STROKE | #b8725b') ||
+        layerStr.startsWith('STROKE | #950000') || layerStr.startsWith('STROKE | #00ff00') ||
+        layerStr.startsWith('STROKE | #2db800') || layerStr.startsWith('FILL | #b80000')) return 'wall';
+    if (layerStr.startsWith('STROKE | #000000')) {
+      const m = layerStr.match(/w=([0-9.]+)pt/);
+      if (m && parseFloat(m[1]) >= 0.25) return 'wall';
+    }
+    if (layerStr.startsWith('STROKE | #0000ff') || layerStr.startsWith('STROKE | #dda56e')) return 'window';
+    if (layerStr.startsWith('STROKE | #b80000') || layerStr.startsWith('STROKE | #ff007e') ||
+        layerStr.startsWith('STROKE | #007095')) return 'door';
+    if (layerStr.startsWith('FILL | #dbffb3')) return 'sunk_05';
+    if (layerStr.startsWith('FILL | #ffe6ff') || layerStr.startsWith('FILL | #00ffff')) return 'sunk_15';
+    if (layerStr.startsWith('FILL | #7edfff')) return 'sunk_20';
     return 'ignore';
   }
 
   document.getElementById('inspectBtn').onclick = async () => {
     const fileInput = document.getElementById('cadFile');
-    if (!fileInput.files.length) return alert('Select your unit plan .pdf first.');
+    if (!fileInput.files.length) return alert('Select a .pdf or .dxf file first.');
     const fd = new FormData(); fd.append('file', fileInput.files[0]);
     const res = await fetch('/inspect', { method: 'POST', body: fd });
     const data = await res.json();
-    const box = document.getElementById('layerBox');
-    box.style.display = 'block';
-    if (data.status !== 'ok') { box.innerText = 'Error: ' + data.message; return; }
+    const boxEl = document.getElementById('layerBox');
+    boxEl.style.display = 'block';
+    if (data.status !== 'ok') { boxEl.innerText = 'Error: ' + data.message; return; }
 
-    box.innerHTML = '<b>Assign Layer Roles (Auto-Detected):</b><br/>' + data.info.layers.map(l => {
-      const role = defaultRole(l.layer);
+    const allLayers = data.info.layers;
+    boxEl.innerHTML = '<b>Assign Layer Roles (Auto-Detected):</b><br/>' + allLayers.map(l => {
+      const role = defaultRole(l.layer, allLayers);
       return `<div class="layer-row">
         <span class="layer-name" title="${l.layer}">
           <span class="swatch" style="background:${l.color}"></span>${l.layer} (${l.count})
@@ -957,19 +2016,38 @@ def index():
         <select class="role-sel" data-layer="${l.layer}">
           <option value="ignore" ${role==='ignore'?'selected':''}>Ignore</option>
           <option value="wall" ${role==='wall'?'selected':''}>Wall</option>
-          <option value="window" ${role==='window'?'selected':''}>Window</option>
+          <option value="window" ${role==='window'?'selected':''}>Window/Slider</option>
           <option value="door" ${role==='door'?'selected':''}>Door</option>
+          <option value="sunk_05" ${role==='sunk_05'?'selected':''}>Sunk -0.05m</option>
+          <option value="sunk_15" ${role==='sunk_15'?'selected':''}>Sunk -0.15m</option>
+          <option value="sunk_20" ${role==='sunk_20'?'selected':''}>Sunk -0.20m</option>
         </select>
       </div>`;
     }).join('');
 
-    pageW_pt = data.info.page_w_pt; pageH_pt = data.info.page_h_pt;
-    pts = []; customMPerPt = 0.0;
-    pdfImg.onload = () => { showTab('2d'); drawCanvas(); };
-    pdfImg.src = '/preview.png?t=' + Date.now();
+    if (data.info.mode === 'pdf') {
+      pageW_pt = data.info.page_w_pt; pageH_pt = data.info.page_h_pt;
+      pts = []; customMPerPt = 0.0;
+      if (pageW_pt > 1800) {
+        document.getElementById('pdfScale').value = '100';
+        document.getElementById('calStatus').innerHTML = '<span style="color:#4ade80;">A0 Full-Floor Sheet detected — set to 1:100 (or calibrate in 2D Tab).</span>';
+      }
+      pdfImg.onload = () => { showTab('2d'); drawCanvas(); };
+      pdfImg.src = '/preview.png?t=' + Date.now();
+    } else {
+      document.getElementById('calStatus').innerText = 'DXF Mode: Auto-scaled from CAD units.';
+      showTab('3d');
+    }
   };
 
+  function updateShareLink() {
+    const wc = encodeURIComponent(document.getElementById('wallColor').value);
+    const fs = encodeURIComponent(document.getElementById('floorStyle').value);
+    document.getElementById('shareBtn').href = `/share.html?wall_color=${wc}&floor_style=${fs}`;
+  }
+
   function applyRealisticMaterials() {
+    updateShareLink();
     if (!currentModel) return;
     const wallHex = document.getElementById('wallColor').value;
     const floorType = document.getElementById('floorStyle').value;
@@ -984,17 +2062,16 @@ def index():
         child.material = new THREE.MeshStandardMaterial({ color: wallHex, roughness: 0.88, metalness: 0.02, flatShading: true });
         child.castShadow = true; child.receiveShadow = true;
       } else if (tag.includes('window_frames')) {
-        child.material = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.5, flatShading: true });
+        child.material = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.4, flatShading: true });
         child.castShadow = true; child.receiveShadow = true;
       } else if (tag.includes('window_glass')) {
-        // MeshStandardMaterial with depthWrite:false avoids the black transmission pass artifact
         child.material = new THREE.MeshStandardMaterial({
-          color: 0x7dd3fc, transparent: true, opacity: 0.35,
-          roughness: 0.15, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide, flatShading: true
+          color: 0x0ea5e9, transparent: true, opacity: 0.36,
+          roughness: 0.08, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide
         });
-        child.castShadow = false; child.receiveShadow = false;
+        child.renderOrder = 200;
       } else if (tag.includes('doors_wood')) {
-        child.material = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.55, metalness: 0.05, flatShading: true });
+        child.material = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.55, flatShading: true });
         child.castShadow = true; child.receiveShadow = true;
       } else if (tag.includes('floor_main')) {
         applyWorldUVs(child);
@@ -1017,13 +2094,16 @@ def index():
 
   document.getElementById('runBtn').onclick = async () => {
     const fileInput = document.getElementById('cadFile');
-    if (!fileInput.files.length) return alert('Select a .pdf file first.');
+    if (!fileInput.files.length) return alert('Select a .pdf or .dxf file first.');
 
-    const walls = [], windows = [], doors = [];
+    const walls = [], windows = [], doors = [], s05 = [], s15 = [], s20 = [];
     document.querySelectorAll('.role-sel').forEach(sel => {
       if (sel.value === 'wall') walls.push(sel.dataset.layer);
       if (sel.value === 'window') windows.push(sel.dataset.layer);
       if (sel.value === 'door') doors.push(sel.dataset.layer);
+      if (sel.value === 'sunk_05') s05.push(sel.dataset.layer);
+      if (sel.value === 'sunk_15') s15.push(sel.dataset.layer);
+      if (sel.value === 'sunk_20') s20.push(sel.dataset.layer);
     });
 
     const fd = new FormData();
@@ -1031,23 +2111,45 @@ def index():
     fd.append('wall_height', document.getElementById('wallHeight').value);
     fd.append('pdf_scale', document.getElementById('pdfScale').value);
     fd.append('custom_m_per_pt', customMPerPt);
+    fd.append('slab_thickness', document.getElementById('slabThick').value);
+    fd.append('ext_opening_pct', document.getElementById('extOpenPct').value);
+    fd.append('int_opening_pct', document.getElementById('intOpenPct').value);
+    fd.append('num_floors', document.getElementById('numFloors').value);
+    fd.append('contingency_pct', document.getElementById('contPct').value);
+    fd.append('gst_pct', document.getElementById('gstPct').value);
+    fd.append('include_provisional', document.getElementById('boqMode').value);
     fd.append('selected_walls', walls.join('||'));
     fd.append('selected_windows', windows.join('||'));
     fd.append('selected_doors', doors.join('||'));
+    fd.append('selected_sunk_05', s05.join('||'));
+    fd.append('selected_sunk_15', s15.join('||'));
+    fd.append('selected_sunk_20', s20.join('||'));
 
-    document.getElementById('audit').innerText = 'Extracting exact layout geometry & room labels...';
+    document.getElementById('audit').innerText = 'Extracting layout geometry, room labels & BOQ...';
     const res = await fetch('/convert', { method: 'POST', body: fd });
     const data = await res.json();
     if (data.status !== 'ok') { document.getElementById('audit').innerText = 'Error: ' + data.message; return; }
 
     const a = data.audit;
+    const bs = data.boq ? data.boq.summary : null;
     document.getElementById('audit').innerHTML = `
-      <b>Exact 3D Build Complete</b><br/>
+      <b>3D Build &amp; BOQ Complete</b><br/>
       Plan Size: <b>${a.width_m} m × ${a.depth_m} m × ${a.height_m} m</b><br/>
-      Windows: <b>${a.windows_detected}</b> | Doors: <b>${a.doors_detected}</b> | Rooms Labeled: <b>${a.rooms_labeled}</b><br/>
-      Scale: <b>1:${a.effective_scale_1_to}</b>
+      Rooms Labeled: <b>${a.rooms_labeled}</b> | Scale: <b>1:${a.effective_scale_1_to}</b><br/>
+      ${bs ? `Net Floor: <b>${bs.net_carpet_sqm} m²</b> (${bs.net_carpet_sqft} sq.ft)` : ''}
     `;
     document.getElementById('dlBtn').style.display = 'block';
+    document.getElementById('boqDlBtn').style.display = 'block';
+    document.getElementById('shareBtn').style.display = 'block';
+    const openBtn = document.getElementById('openClientBtn');
+    openBtn.style.display = 'block';
+    openBtn.onclick = () => {
+      const wc = encodeURIComponent(document.getElementById('wallColor').value);
+      const fs = encodeURIComponent(document.getElementById('floorStyle').value);
+      window.open('/share.html?wall_color=' + wc + '&floor_style=' + fs, '_blank');
+    };
+    updateShareLink();
+    renderBoqPanel(data.boq);
     showTab('3d');
     clearMeasure();
 
@@ -1065,6 +2167,16 @@ def index():
       currentModel.rotation.x = -Math.PI / 2;
       applyRealisticMaterials();
       scene.add(currentModel);
+
+      const box3 = new THREE.Box3().setFromObject(currentModel);
+      const size = box3.getSize(new THREE.Vector3());
+      modelSpan = Math.max(size.x, size.z, 15);
+      const s = modelSpan * 0.75;
+      sunLight.shadow.camera.left = -s; sunLight.shadow.camera.right = s;
+      sunLight.shadow.camera.top = s; sunLight.shadow.camera.bottom = -s;
+      sunLight.shadow.camera.updateProjectionMatrix();
+      camera.position.set(modelSpan * 0.7, modelSpan * 0.85, modelSpan * 0.75);
+      controls.target.set(0, 0, 0);
     });
   };
 </script>

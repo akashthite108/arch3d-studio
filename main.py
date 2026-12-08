@@ -276,6 +276,111 @@ def extract_room_labels(page, scale: float, page_w: float, page_h: float, cx: fl
     return match_names_and_dims(names, dims, cx, cy)
 
 
+def extract_marked_voids_pdf(page, scale: float, page_w: float, page_h: float, markers):
+    """Shafts drawn with a big X corner-to-corner (any layer, solid or dashed) and labelled
+    DUCT / SHAFT / OTS: the outline through the X's endpoints is the void. Returns model polygons.
+
+    Diagonal pieces are clustered; a cluster is an X when both diagonals of its minimum
+    rectangle are covered by line work, the rectangle is mostly empty (thin lines, not hatch),
+    it is at least 0.5 m wide and a void label sits inside."""
+    if not markers:
+        return []
+    pieces = []   # (style, line)
+    for d in page.get_drawings():
+        r = d.get("rect")
+        if r is not None and page_w > 1200 and r.x0 > page_w * 0.87:
+            continue
+        style = pdf_style_key(d)[0]
+        for it in d.get("items", []):
+            if it[0] != "l":
+                continue
+            p1, p2 = it[1], it[2]
+            x1, y1, x2, y2 = p1.x * scale, (page_h - p1.y) * scale, p2.x * scale, (page_h - p2.y) * scale
+            L = math.hypot(x2 - x1, y2 - y1)
+            if L < 1e-6 or L > 15.0:
+                continue
+            ang = math.degrees(math.atan2(abs(y2 - y1), abs(x2 - x1)))
+            if 8.0 < ang < 82.0:                          # diagonal
+                pieces.append((style, LineString([(x1, y1), (x2, y2)])))
+    if len(pieces) < 2:
+        return []
+    mk = [Point(m) for m in markers]
+    # only bother with line work near a void label
+    near = unary_union([m.buffer(12.0) for m in mk])
+    by_style = {}
+    for st, pc in pieces:
+        if pc.intersects(near):
+            by_style.setdefault(st, []).append(pc)
+    clusters = []   # an X is drawn in one line style; never mix it with a neighbouring hatch
+    for grp in by_style.values():
+        clusters.extend(extract_polys(unary_union([pc.buffer(0.08, cap_style=3) for pc in grp])))
+    voids = []
+    for cl in clusters:
+        rect = cl.minimum_rotated_rectangle
+        if rect.geom_type != "Polygon":
+            continue
+        L, T = rect_dims(rect)
+        if T < 0.5 or cl.area > 0.25 * rect.area:
+            continue
+        c = list(rect.exterior.coords)
+        d1, d2 = LineString([c[0], c[2]]), LineString([c[1], c[3]])
+        cov = lambda dg: dg.intersection(cl.buffer(0.05)).length / dg.length
+        c1, c2 = cov(d1), cov(d2)
+        # an X: one diagonal runs corner to corner; the other at least crosses (an L-shaped
+        # shaft has its second diagonal ending short of the bounding-rectangle corner)
+        if max(c1, c2) < 0.9 or min(c1, c2) < 0.25:
+            continue
+        shape = cl.convex_hull.buffer(-0.08, join_style=2)   # X endpoints = shaft corners
+        if shape.is_empty or shape.geom_type != "Polygon":
+            continue
+        if any(shape.contains(m) for m in mk):
+            voids.append(shape)
+    return voids
+
+
+OPENING_ROW = re.compile(r"\b([A-Z]{1,3}\d{0,2}[A-Z]?)\s*[-–:=]\s*(\d{3,4})\s*[xX×*]\s*(\d{3,4})\b")
+
+
+def parse_openings(words, plan_xmax=None):
+    """Doors / windows from the drawing's own Schedule of Openings + opening tags.
+
+    words: [(x0, y0, x1, y1, text)] with y growing downward. The schedule rows look like
+    'D - 1200 x 2425' / 'W4 - 1800 x 2125'; every tag in the plan ('D', 'W4' ...) is one opening.
+    Returns {code: {"w": m, "h": m, "count": n, "kind": ...}} or {}."""
+    rows = {}
+    for w in words:
+        rows.setdefault(round(((w[1] + w[3]) / 2.0) / 3.0), []).append(w)
+    sched, sched_boxes = {}, []
+    for k in sorted(rows):
+        line_words = sorted(rows[k], key=lambda w: w[0])
+        line = " ".join(w[4] for w in line_words).upper()
+        for m in OPENING_ROW.finditer(line):
+            code, wmm, hmm = m.group(1), int(m.group(2)), int(m.group(3))
+            if 300 <= wmm <= 6000 and 300 <= hmm <= 3500:
+                sched[code] = {"w": wmm / 1000.0, "h": hmm / 1000.0, "count": 0}
+                for w in line_words:
+                    if w[4].upper() == code:
+                        sched_boxes.append((w[0], w[1]))
+    if not sched:
+        return {}
+    for w in words:
+        t = w[4].upper().strip()
+        if t in sched and (w[0], w[1]) not in sched_boxes and (plan_xmax is None or w[0] <= plan_xmax):
+            sched[t]["count"] += 1
+    for code, o in sched.items():
+        if code.startswith("LD"):
+            o["kind"] = "lift"              # lift doors: by lift manufacturer
+        elif code.startswith("FD"):
+            o["kind"] = "fire"
+        elif code.startswith("SD"):
+            o["kind"] = "slider"            # glazed sliding door
+        elif code.startswith(("W", "SW", "V", "KW", "BW")) or (o["h"] < 2.0 and not code.startswith("D")):
+            o["kind"] = "window"
+        else:
+            o["kind"] = "door"
+    return {c: o for c, o in sched.items() if o["count"] > 0}
+
+
 def detect_dimension_scale(page):
     """Reads the drawing's own dimension strings (e.g. '3250' written on a dimension line)
     and fits paper length = value / scale + overshoot. Returns (scale_1_to, n_used) or
@@ -347,7 +452,7 @@ def detect_wall_structure(text: str):
                 pos += 1
     rcc = re.search(r"SHEAR\s*WALL|R\.?\s?C\.?\s?C\.?\s*(WALL|COLUMN)|\bCOLUMNS?\b|\bMIVAN\b", t)
     if neg and not pos and not rcc:
-        return "none", f"Legend lists {neg} wall type(s), all NON STRUCTURAL — walls billed as AAC; RCC walls/columns excluded."
+        return "none", f"Legend lists {neg} wall type(s), all NON STRUCTURAL — those are billed as AAC; walls drawn with an X (shear / lift-core walls) are billed as RCC; columns come from the structural drawings."
     if rcc or pos:
         return "thickness", "Legend mentions structural/RCC walls — walls at or above the RCC thickness are billed as RCC."
     return "thickness", "No wall legend found — walls at or above the RCC thickness are billed as RCC."
@@ -524,39 +629,47 @@ def double_line_wall_faces(lines, max_wall_thick: float = DOUBLE_LINE_MAX_WALL):
     return faces
 
 
-def _drop_crossing_symbols(lines, max_cross_deg: float = 35.0):
-    """Removes X symbols drawn on wall layers (opening / elevation-feature crosses).
+def _split_crossing_symbols(lines, max_cross_deg: float = 35.0, max_wall_thick: float = 0.45):
+    """Finds X symbols drawn on wall layers: two straight lines crossing in their interiors at a
+    shallow angle (wall edges never do that).
 
-    Two straight lines that cross each other in their interiors at a shallow angle are
-    never wall edges — wall edges meet at ends or at T/L junctions."""
+    An X spanning a thin rectangle (<= 0.45 m wide) is the usual mark for an RCC shear / lift-core
+    wall (often tagged SW / LW): it becomes a solid wall rectangle, flagged as RCC.
+    A wide X (duct, cut-out, opening symbol) is dropped. Returns (remaining_lines, rcc_rects)."""
+    from shapely.geometry import MultiPoint
     from shapely.strtree import STRtree
 
     two_pt = [i for i, ln in enumerate(lines) if len(ln.coords) == 2 and ln.length > 0.3]
     if len(two_pt) < 2:
-        return lines
+        return lines, []
     sub = [lines[i] for i in two_pt]
     tree = STRtree(sub)
-    drop = set()
+    drop, rects = set(), []
     for a_i, a in enumerate(sub):
         (ax0, ay0), (ax1, ay1) = a.coords
         for b_i in tree.query(a):
-            if b_i <= a_i:
+            if b_i <= a_i or two_pt[a_i] in drop or two_pt[b_i] in drop:
                 continue
-            b = sub[b_i]
-            if not a.crosses(b):
+            bb = sub[b_i]
+            if not a.crosses(bb):
                 continue
-            x = a.intersection(b)
+            x = a.intersection(bb)
             if x.geom_type != "Point":
                 continue
-            # interior crossing on both lines (not at/near an endpoint)
-            if min(x.distance(Point(c)) for c in list(a.coords) + list(b.coords)) < 0.05:
+            if min(x.distance(Point(c)) for c in list(a.coords) + list(bb.coords)) < 0.05:
                 continue
-            (bx0, by0), (bx1, by1) = b.coords
+            (bx0, by0), (bx1, by1) = bb.coords
             ang = abs(math.degrees(math.atan2(ay1 - ay0, ax1 - ax0) - math.atan2(by1 - by0, bx1 - bx0))) % 180.0
             ang = min(ang, 180.0 - ang)
-            if ang <= max_cross_deg:
-                drop.update((two_pt[a_i], two_pt[b_i]))
-    return [ln for i, ln in enumerate(lines) if i not in drop]
+            if ang > max_cross_deg:
+                continue
+            drop.update((two_pt[a_i], two_pt[b_i]))
+            hull = MultiPoint(list(a.coords) + list(bb.coords)).convex_hull
+            if hull.geom_type == "Polygon":
+                L, T = rect_dims(hull)
+                if T <= max_wall_thick and L >= 0.3:
+                    rects.append(hull.minimum_rotated_rectangle)
+    return [ln for i, ln in enumerate(lines) if i not in drop], rects
 
 
 def _drop_opening_symbols(lines, faces_u, tol_deg: float = 1.5):
@@ -609,6 +722,48 @@ def _min_corner_angle(poly: Polygon) -> float:
     return best
 
 
+def regularize_walls(walls_union):
+    """Cleans wall solids so the 3D walls are smooth and wall faces are measured on true edges.
+
+    - crumbs (< 0.02 m²) and slivers are dropped
+    - revision clouds / symbols (compact, many-vertex outlines) and small wedges are dropped
+    - pieces that are essentially rectangles become exact rectangles
+    - other pieces (L / T / rings) get jagged edges straightened (2 cm tolerance)
+    Jagged edges also inflate wall perimeters, i.e. plaster, skirting and masonry lengths.
+    """
+    out = []
+    for p in extract_polys(walls_union):
+        if p.area < 0.02:
+            continue
+        mrr = p.minimum_rotated_rectangle
+        L, T = rect_dims(p)
+        fill = p.area / mrr.area if mrr.area > 0 else 0.0
+        simp = p.simplify(0.02, preserve_topology=True)
+        n_vert = len(simp.exterior.coords) + sum(len(r.coords) for r in simp.interiors)
+        aspect = L / T if T > 1e-6 else 99.0
+        # revision cloud / symbol: compact, lots of vertices, mostly empty bounding rectangle
+        if L < 2.0 and aspect < 2.5 and n_vert > 40 and fill < 0.5:
+            continue
+        # small sharp wedge (left from symbol lines)
+        if p.area < 0.6 and _min_corner_angle(simp) < 20.0:
+            continue
+        if fill >= 0.9 and not p.interiors:
+            out.append(mrr)               # essentially a rectangle -> exact rectangle
+        else:
+            cp = simp if simp.is_valid else simp.buffer(0)
+            out.extend(extract_polys(cp))
+    if not out:
+        return walls_union
+    merged = unary_union(out)
+    merged = merged if merged.is_valid else merged.buffer(0)
+    # Opening (erode + dilate, 3 cm): removes ribbons thinner than 6 cm that are glued to walls
+    # (revision clouds, leader / symbol line work). Real walls are >= 75 mm and survive intact.
+    opened = merged.buffer(-0.03, join_style=2).buffer(0.03, join_style=2)
+    if not opened.is_empty and opened.area > 0.9 * merged.area:
+        merged = unary_union([p for p in extract_polys(opened) if p.area >= 0.02])
+    return merged
+
+
 def build_3d_scene_from_geometry(
     rcc_polygons,
     masonry_lines,
@@ -626,6 +781,8 @@ def build_3d_scene_from_geometry(
     ext_opening_pct: float = 18.0,
     int_opening_pct: float = 12.0,
     void_markers=None,
+    void_polys=None,
+    openings=None,
     flats_per_floor: int = 0,
     wall_structure: str = "thickness",
     rcc_min_thick: float = 0.175,
@@ -634,6 +791,7 @@ def build_3d_scene_from_geometry(
     window_lines = window_lines or []
     door_leaf_lines = door_leaf_lines or []
     wall_polys = list(rcc_polygons)
+    rcc_marked = []   # walls the drawing marks as RCC (X inside the wall outline)
     if masonry_lines:
         hatch_lines, straight_lines = [], []
         for ln in masonry_lines:
@@ -660,7 +818,10 @@ def build_3d_scene_from_geometry(
                     wall_polys.append(cluster.simplify(0.05, preserve_topology=True))
 
         if straight_lines:
-            straight_lines = _drop_crossing_symbols(straight_lines)
+            straight_lines, x_walls = _split_crossing_symbols(straight_lines)
+            if x_walls:
+                rcc_marked.extend(x_walls)
+                wall_polys.extend(x_walls)
         if straight_lines:
             # Double-line walls -> exact solid faces; their edge lines need no thin strip.
             dl_faces = double_line_wall_faces(straight_lines)
@@ -696,6 +857,7 @@ def build_3d_scene_from_geometry(
         clean_walls.extend(extract_polys(cp))
     if clean_walls:
         walls_union = unary_union(clean_walls)
+    walls_union = regularize_walls(walls_union)
 
     win_sills, win_headers, win_frames, win_glass = [], [], [], []
     window_count = 0
@@ -779,6 +941,44 @@ def build_3d_scene_from_geometry(
     except Exception:
         solid_footprint = box(min_x, min_y, max_x, max_y)
 
+    # Remove façade recesses the big closing bridged over. A tighter closing (gaps <= 3 m: windows,
+    # sliders, balcony fronts) shows what is really enclosed; what only the big closing adds is a
+    # recess candidate. Candidates holding a room label (balcony, bedroom ...) or a floor fill stay.
+    # Candidates labelled only "Service Slab" keep a 0.75 m ledge strip along the walls (typical service slab 600–750 mm).
+    LEDGE_NAMES = ("SERVICE SLAB",)
+    recess_area = 0.0
+    try:
+        tight = foot_src.buffer(1.5, cap_style=3, join_style=2).buffer(-1.5, cap_style=3, join_style=2)
+        tight = unary_union([Polygon(p.exterior) for p in extract_polys(tight)])
+        fills = [p for p in (toilet_floors + wash_floors + sitout_floors) if p is not None and not p.is_empty]
+        floor_fills = unary_union(fills) if fills else Polygon()
+        outer = unary_union([LineString(p.exterior.coords) for p in extract_polys(solid_footprint)]).buffer(0.05)
+        cuts = []
+        for r in extract_polys(solid_footprint.difference(tight)):
+            if r.area < 1.5 or not r.intersects(outer):
+                continue
+            if not floor_fills.is_empty and r.intersection(floor_fills).area >= 0.2 * r.area:
+                continue
+            names = [str(l["name"]).upper() for l in room_labels if r.contains(Point(l["x"] + cx, l["y"] + cy))]
+            if any(n not in LEDGE_NAMES for n in names):
+                continue                      # a real room / balcony
+            if names:
+                # keep a ledge strip along the walls set back from the façade (fins / elevation
+                # features on the façade line do not carry a service slab)
+                inner_walls = walls_union.difference(outer.buffer(0.6))
+                cut = r.difference(inner_walls.buffer(0.75, cap_style=2, join_style=2))
+            else:
+                cut = r
+            cut = unary_union([c for c in extract_polys(cut) if c.area >= 1.5 and c.intersects(outer)])
+            if not cut.is_empty:
+                cuts.append(cut)
+        if cuts:
+            recess_area = sum(c.area for c in cuts)
+            solid_footprint = solid_footprint.difference(unary_union(cuts).buffer(0.001))
+            solid_footprint = unary_union([p for p in extract_polys(solid_footprint) if p.area > 0.5])
+    except Exception:
+        pass
+
     # Cut slab voids ONLY where the drawing labels a shaft / duct / OTS / cut-out.
     # Unlabelled enclosed regions are rooms and must stay part of the slab.
     lbl_pts = [Point(l["x"] + cx, l["y"] + cy) for l in room_labels]
@@ -792,6 +992,14 @@ def build_3d_scene_from_geometry(
                 and not any(v.contains(p) for p in lbl_pts)
             ):
                 void_cuts.append(v)
+    # Shafts marked with a big X + DUCT/SHAFT/OTS label: exact rectangles from the X.
+    for v in (void_polys or []):
+        if not v.intersects(solid_footprint) or any(v.contains(p) for p in lbl_pts):
+            continue
+        done = unary_union(void_cuts) if void_cuts else Polygon()
+        if not done.is_empty and v.intersection(done).area > 0.5 * v.area:
+            continue                                   # already cut via its enclosing walls
+        void_cuts.append(v.intersection(solid_footprint))
     if void_cuts:
         solid_footprint = solid_footprint.difference(unary_union(void_cuts))
 
@@ -813,6 +1021,8 @@ def build_3d_scene_from_geometry(
         wall_structure=wall_structure,
         rcc_min_thick=rcc_min_thick,
         structure_note=structure_note,
+        rcc_marked=rcc_marked,
+        openings=openings,
     )
 
     sunk_all = toilet_floors + wash_floors + sitout_floors
@@ -849,11 +1059,15 @@ def build_3d_scene_from_geometry(
         "width_m": round(width_m, 2),
         "depth_m": round(depth_m, 2),
         "height_m": round(wall_height, 2),
-        "windows_detected": window_count,
-        "doors_detected": len(door_polys),
+        "windows_detected": sum(o["count"] for o in (openings or {}).values() if o["kind"] in ("window", "slider")) or window_count,
+        "doors_detected": sum(o["count"] for o in (openings or {}).values() if o["kind"] in ("door", "fire")) or len(door_polys),
         "rooms_labeled": len(room_labels),
         "effective_scale_1_to": round(effective_scale, 2),
         "openings_as_gaps": boq_report["summary"].get("openings_as_gaps", False),
+        "recess_removed_sqm": round(recess_area, 2),
+        "rcc_marked_walls": len(rcc_marked),
+        "void_cut_sqm": round(unary_union(void_cuts).area, 2) if void_cuts else 0.0,
+        "openings_from_schedule": {c: o["count"] for c, o in (openings or {}).items()},
     }
     return glb_bytes, audit, room_labels, boq_report
 
@@ -892,7 +1106,9 @@ def parse_pdf_to_3d(
     ws_auto, ws_reason = detect_wall_structure(page.get_text())
     ws_used = ws_auto if wall_structure == "auto" else wall_structure
     if wall_structure != "auto":
-        ws_reason = "Set manually: " + ("all walls non-structural (AAC)." if ws_used == "none" else f"walls >= {int(rcc_min_thick*1000)}mm billed as RCC.")
+        ws_reason = "Set manually: " + ("all walls non-structural (AAC)." if ws_used == "none" else f"walls >= {int(rcc_min_thick*1000)}mm (and X-marked walls) billed as RCC.")
+    elif ws_used == "none":
+        ws_used = "marked"   # legend: hatched walls are masonry; X-marked walls are RCC
     used_scale = scale / PT_TO_METERS
     scale_warning = ""
     if det_scale and abs(used_scale / det_scale - 1.0) > 0.03:
@@ -1025,6 +1241,11 @@ def parse_pdf_to_3d(
         if is_fill:
             flush_chain()
 
+    _vm = extract_void_markers_pdf(page, scale, page_w, page_h)
+    try:
+        openings = parse_openings(page.get_text("words"), plan_xmax=page_w * 0.87 if page_w > 1200 else None)
+    except Exception:
+        openings = {}
     result = build_3d_scene_from_geometry(
         rcc_polygons,
         masonry_lines,
@@ -1041,7 +1262,9 @@ def parse_pdf_to_3d(
         slab_thickness=slab_thickness,
         ext_opening_pct=ext_opening_pct,
         int_opening_pct=int_opening_pct,
-        void_markers=extract_void_markers_pdf(page, scale, page_w, page_h),
+        void_markers=_vm,
+        void_polys=extract_marked_voids_pdf(page, scale, page_w, page_h, _vm),
+        openings=openings,
         flats_per_floor=flats_per_floor,
         wall_structure=ws_used,
         rcc_min_thick=rcc_min_thick,
@@ -1052,6 +1275,14 @@ def parse_pdf_to_3d(
     result[1]["detected_scale_1_to"] = det_scale
     result[1]["scale_warning"] = scale_warning
     return result
+
+
+def _dxf_openings(dxf_words):
+    """DXF text -> openings. Each TEXT is one 'word'; schedule rows are grouped by y."""
+    if not dxf_words:
+        return {}
+    # split multi-token texts ('D - 1200 x 2425') into one row entry, keep tags as single words
+    return parse_openings([(w[0] * 100, w[1] * 100, w[2] * 100, w[3] * 100, w[4]) for w in dxf_words])
 
 
 def parse_dxf_to_3d(
@@ -1098,7 +1329,7 @@ def parse_dxf_to_3d(
         rcc_polygons, masonry_lines = [], []
         toilet_floors, wash_floors, sitout_floors = [], [], []
         names, dims, void_markers = [], [], []
-        all_text = []
+        all_text, dxf_words = [], []
 
         for e in msp:
             etype = e.dxftype()
@@ -1112,6 +1343,8 @@ def parse_dxf_to_3d(
                 pos = e.dxf.insert
                 mx, my = pos.x * unit_scale, pos.y * unit_scale
                 all_text.append(upper)
+                hgt = float(getattr(e.dxf, "height", 0.0) or getattr(e.dxf, "char_height", 0.0) or 0.0) * unit_scale or 0.2
+                dxf_words.append((mx, -my - hgt, mx + 0.6 * hgt * len(upper), -my, upper))
                 if is_void_text(upper):
                     void_markers.append((mx, my))
                 dim_str, rem = parse_dimension_text(upper)
@@ -1185,6 +1418,7 @@ def parse_dxf_to_3d(
             ext_opening_pct=ext_opening_pct,
             int_opening_pct=int_opening_pct,
             void_markers=void_markers,
+            openings=_dxf_openings(dxf_words),
             flats_per_floor=flats_per_floor,
             wall_structure=(dxf_ws if wall_structure == "auto" else wall_structure),
             rcc_min_thick=rcc_min_thick,
@@ -2350,6 +2584,9 @@ def index():
       Rooms Labeled: <b>${a.rooms_labeled}</b> | Scale: <b>1:${a.effective_scale_1_to}</b><br/>
       ${bs ? `Net Floor: <b>${bs.net_carpet_sqm} m²</b> (${bs.net_carpet_sqft} sq.ft)` : ''}
       ${a.wall_structure_reason ? `<br/><span style="color:#93c5fd;">Walls: ${a.wall_structure_reason}</span>` : ''}
+      ${(a.recess_removed_sqm || a.void_cut_sqm) ? `<br/><span style="color:#93c5fd;">Slab: −${a.recess_removed_sqm || 0} m² open façade recesses, −${a.void_cut_sqm || 0} m² shafts/ducts.</span>` : ''}
+      ${a.rcc_marked_walls ? `<br/><span style="color:#93c5fd;">${a.rcc_marked_walls} X-marked shear / lift-core walls billed as RCC.</span>` : ''}
+      ${a.openings_from_schedule && Object.keys(a.openings_from_schedule).length ? `<br/><span style="color:#93c5fd;">Openings from schedule: ${Object.entries(a.openings_from_schedule).map(([k,v]) => k + '×' + v).join(', ')}</span>` : ''}
       ${a.openings_as_gaps ? `<br/><span style="color:#93c5fd;">Openings are drawn as gaps in the walls — opening % deductions not applied again (window allowance uses the gross façade).</span>` : ''}
       ${a.scale_warning ? `<br/><span style="color:#f87171;font-weight:600;">⚠ ${a.scale_warning}</span>` : ''}
     `;

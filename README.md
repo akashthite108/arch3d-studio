@@ -23,6 +23,11 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 - **Scale** is read from the drawing's own dimension strings on Inspect (sheets plotted "fit to page" often say 1:100 but aren't). A red warning appears if the scale used disagrees by more than 3%.
 - **Wall structure** is read from the legend: if every wall type is "NON STRUCTURAL" (and nothing mentions RCC / shear walls / columns), all walls are billed as AAC and RCC walls are excluded (take them from the structural drawings). Override in the sidebar, with an editable RCC thickness.
 - **Openings drawn as gaps** (normal CAD practice) are detected from the façade; the % opening deductions are then not applied a second time, and the lintel strip above façade openings is added back.
+- **Doors & windows** are counted from the drawing's own **Schedule of Openings** (e.g. `W4 - 1800 x 2125`) and the opening tags in the plan; the BOQ marks them "CAD Schedule". Without a schedule they fall back to allowances.
+- **Shear / lift-core walls** drawn with an X inside the wall outline (often tagged SW / LW) are filled as walls and billed as RCC.
+- **Shafts** drawn with a big X (solid or dashed, any layer) and labelled DUCT / SHAFT / OTS are cut from the slab exactly.
+- **Open façade recesses** bridged by the slab outline are removed unless they hold a room label (balconies stay; service-slab ledges keep a 0.75 m strip).
+- **Wall clean-up**: near-rectangular wall pieces become exact rectangles, jagged edges are straightened, and revision clouds / symbol line work thinner than 6 cm are removed — smoother 3D walls and true wall-face lengths.
 - **Flats / floor** is auto-detected from Kitchen/Living labels (falls back to 1), or set it in the sidebar.
 
 ## Tests

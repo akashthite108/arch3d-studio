@@ -6,9 +6,12 @@ Run:  pip install pytest  &&  pytest -q
 import os
 import sys
 
+import math
+
 import ezdxf
 import pymupdf
 import pytest
+from shapely.ops import unary_union
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import main  # noqa: E402
@@ -115,8 +118,8 @@ def _a1_sheet_with_frame(x_symbol=False, separate_frame=True):
     return doc.tobytes()
 
 
-@pytest.mark.parametrize("x_symbol,separate_frame", [(False, True), (True, True), (False, False)],
-                         ids=["frame_own_path", "x_symbol_in_opening", "frame_merged_into_wall_path"])
+@pytest.mark.parametrize("x_symbol,separate_frame", [(False, True), (False, False)],
+                         ids=["frame_own_path", "frame_merged_into_wall_path"])
 def test_pdf_sheet_frame_in_wall_style_is_ignored(x_symbol, separate_frame):
     b = _a1_sheet_with_frame(x_symbol, separate_frame)
     layer = main.inspect_pdf(b)["layers"][0]["layer"]
@@ -175,3 +178,75 @@ def test_material_takeoff_follows_mode(tmp_path):
     main.recalculate_boq_totals(boq, single_unit=True)   # single flat: façade halved
     after = mats()["Exterior Weathercoat Paint (2 Coats)"]
     assert after < before
+
+
+def test_x_marked_wall_becomes_rcc_wall():
+    """An X spanning a thin wall rectangle is the RCC shear / lift-core wall mark (e.g. 'B-SW17')."""
+    def run(xs):
+        b = _a1_sheet_with_frame(x_symbol=xs)
+        layer = main.inspect_pdf(b)["layers"][0]["layer"]
+        return _boq(main.parse_pdf_to_3d(b, 3.0, 100, 0, 0.04, 0.045, 1.5, layer, "", "", ""))
+    a0, s0, _ = run(False)
+    a1, s1, _ = run(True)
+    assert a1["rcc_marked_walls"] == 1
+    assert s1["wall_footprint_sqm"] == pytest.approx(WALLS + 0.115 * 1.0, abs=0.03)       # X filled as wall
+    assert s1["rcc_wall_footprint_sqm"] - s0["rcc_wall_footprint_sqm"] == pytest.approx(0.115, abs=0.02)
+    assert s1["gross_slab_sqm"] == pytest.approx(GROSS, abs=0.05)
+
+
+# ---------------- openings schedule, recesses, shafts, smooth walls ----------------
+
+def test_opening_schedule_and_tags():
+    W = [(900, 100, 960, 110, "D"), (965, 100, 970, 110, "-"), (975, 100, 1000, 110, "1200"), (1005, 100, 1010, 110, "x"), (1015, 100, 1040, 110, "2425"),
+         (900, 120, 920, 130, "W4"), (925, 120, 930, 130, "-"), (935, 120, 960, 130, "1800"), (965, 120, 970, 130, "x"), (975, 120, 1000, 130, "2125")]
+    W += [(100 + i * 30, 400, 110 + i * 30, 410, "D") for i in range(3)] + [(100, 500 + i * 20, 115, 510 + i * 20, "W4") for i in range(5)]
+    o = main.parse_openings(W)
+    assert o["D"]["count"] == 3 and o["D"]["kind"] == "door" and o["D"]["w"] == 1.2
+    assert o["W4"]["count"] == 5 and o["W4"]["kind"] == "window" and o["W4"]["h"] == 2.125
+
+
+def test_open_facade_recess_is_not_slab(tmp_path):
+    """12 x 10 m block with a 4 m wide x 3 m deep open recess in the left façade."""
+    def build(msp):
+        r = lambda x1, y1, x2, y2: msp.add_lwpolyline([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], close=True, dxfattribs={"layer": "WALLS"})
+        r(0, 0, 12000, 230); r(0, 9770, 12000, 10000); r(11770, 230, 12000, 9770)      # bottom, top, right
+        r(0, 230, 230, 3000); r(0, 7000, 230, 9770)                                       # left wall, open 3..7 m
+        r(230, 2770, 3000, 3000); r(230, 7000, 3000, 7230); r(2770, 3000, 3000, 7000)     # recess walls (3 m deep)
+    audit, s, _ = _boq(main.parse_dxf_to_3d(_dxf_bytes(build, tmp_path), 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", ""))
+    assert audit["recess_removed_sqm"] > 10.0
+    assert s["gross_slab_sqm"] == pytest.approx(120.0 - 4.0 * 2.77, abs=1.5)
+
+
+def test_dashed_x_duct_is_cut_from_slab():
+    doc = pymupdf.open()
+    pg = doc.new_page(width=842, height=595)
+    k = 72 / 25.4 / 100 * 1000
+    P = lambda x, y: (150 + x * k, 60 + (16 - y) * k)
+    sh = pg.new_shape()
+    for x0, y0, x1, y1 in [(0, 0, 16, .23), (0, 15.77, 16, 16), (0, .23, .23, 15.77), (15.77, .23, 16, 15.77),
+                           (5, 5, 9, 5.2), (5, 8.8, 9, 9), (5, 5.2, 5.2, 8.8), (8.8, 5.2, 9, 8.8)]:     # outer walls + duct walls
+        a, b = P(x0, y1), P(x1, y0)
+        sh.draw_rect(pymupdf.Rect(a[0], a[1], b[0], b[1]))
+    sh.finish(color=None, fill=(0, 0.44, 0.58)); sh.commit()
+    dx = pg.new_shape()
+    for (xa, ya), (xb, yb) in [((5.2, 5.2), (8.8, 8.8)), ((5.2, 8.8), (8.8, 5.2))]:            # dashed X
+        n = 40
+        for i in range(n):
+            t0, t1 = i / n, (i + 0.6) / n
+            dx.draw_line(P(xa + (xb - xa) * t0, ya + (yb - ya) * t0), P(xa + (xb - xa) * t1, ya + (yb - ya) * t1))
+    dx.finish(color=(0.5, 0.5, 0.5), width=0.4); dx.commit()
+    pg.insert_text(P(6.6, 7.2), "DUCT", fontsize=6)
+    b = doc.tobytes()
+    layer = [l["layer"] for l in main.inspect_pdf(b)["layers"] if l["layer"].startswith("FILL")][0]
+    audit, s, _ = _boq(main.parse_pdf_to_3d(b, 3.0, 100, 0, 0.04, 0.045, 1.5, layer, "", "", ""))
+    assert audit["void_cut_sqm"] == pytest.approx(3.6 * 3.6, abs=0.6)
+    assert s["gross_slab_sqm"] == pytest.approx(256.0 - 3.6 * 3.6, abs=1.0)
+
+
+def test_regularize_walls_squares_jagged_rectangle_and_drops_cloud():
+    from shapely.geometry import Polygon, Point
+    jag = Polygon([(0, 0)] + [(x / 10, 0.2 + (0.01 if i % 2 else -0.01)) for i, x in enumerate(range(0, 41))] + [(4, 0)])
+    cloud = unary_union([Point(10 + 0.3 * math.cos(a), 0.3 * math.sin(a)).buffer(0.12).exterior.buffer(0.01) for a in [i * 0.5 for i in range(13)]])
+    out = main.extract_polys(main.regularize_walls(unary_union([jag, cloud])))
+    assert len(out) == 1
+    assert len(out[0].exterior.coords) == 5        # exact rectangle

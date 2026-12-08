@@ -48,6 +48,7 @@ DEFAULT_RATES = {
     "DRW-04": 5800.0,    # UPVC / Powder-Coated Aluminium Windows & Sliders (sq.m)
     "DRW-05": 4200.0,    # Balcony Toughened Glass / MS Railing (RMT)
     "DRW-06": 750.0,     # Granite Window Sills & Door Jamb Frames (RMT)
+    "DRW-07": 32000.0,   # Fire-Rated Doors (2-hr, with frame & hardware) (Nos)
     # Kitchen Otta & Fixtures (Provisional)
     "KIT-01": 48000.0,   # Granite Kitchen Otta, Dado, SS Sink & Hardware (Per Flat)
     # MEP & Vertical Transport (Provisional)
@@ -137,7 +138,10 @@ def _external_face_length(walls, footprint, ray_len: float = 3.0, step: float = 
     parts = _extract_polys(walls)
     tree = STRtree(parts)
     walls_p = prep(walls.buffer(0.003))
-    fp_p = prep(footprint.buffer(0.003))
+    # Shafts / ducts are holes in the slab but still inside the building: test against the
+    # outline with holes filled, so walls facing a shaft are not billed as façade.
+    filled = unary_union([Polygon(p.exterior) for p in _extract_polys(footprint)])
+    fp_p = prep(filled.buffer(0.003))
     total = 0.0
     rings = []
     for p in parts:
@@ -221,6 +225,8 @@ def compute_industrial_boq(
     wall_structure: str = "thickness",
     structure_note: str = "",
     openings_as_gaps: bool = False,
+    rcc_marked=None,
+    openings=None,
     cx: float = 0.0,
     cy: float = 0.0,
     num_floors: int = 1,
@@ -273,8 +279,15 @@ def compute_industrial_boq(
         pt = Point(lbl["x"] + cx, lbl["y"] + cy)
         cell = next((c for c in room_cells if c.contains(pt)), None)
         dims = _parse_single_dim_m(str(lbl.get("dim", "") or ""))
-        area_est = cell.area if cell is not None else (dims[0] * dims[1] if dims else 0.0)
-        perim_est = cell.length if cell is not None else (2.0 * (dims[0] + dims[1]) if dims else 0.0)
+        # Printed room size (e.g. "1450x2450") is the architect's exact figure -> use it first.
+        # A measured cell can leak through a door gap into the next room, so it is only used
+        # when no size is printed, and only if it is a plausible single-room size.
+        if dims:
+            area_est, perim_est = dims[0] * dims[1], 2.0 * (dims[0] + dims[1])
+        elif cell is not None and cell.area <= 12.0:
+            area_est, perim_est = cell.area, cell.length
+        else:
+            area_est, perim_est = 0.0, 0.0
         if "BEDROOM" in nm:
             bed_count += 1
         if any(k in nm for k in ("TOILET", "BATH", "WC")):
@@ -310,10 +323,17 @@ def compute_industrial_boq(
 
     # wall_structure: "thickness" -> walls >= rcc_min_thick are RCC; "none" -> the drawing's walls
     # are all non-structural masonry (RCC walls/columns come from the structural drawings).
+    # "marked": only walls the drawing marks as RCC (X inside the outline); "none": no RCC walls.
+    marked = _safe_union(rcc_marked or []).intersection(walls_in_slab) if rcc_marked else Polygon()
     if wall_structure == "none":
-        rcc_geom, masonry_geom = Polygon(), walls_in_slab
+        rcc_geom = Polygon()
+    elif wall_structure == "marked":
+        rcc_geom = marked
     else:
-        rcc_geom, masonry_geom = _split_rcc_vs_masonry(walls_in_slab, rcc_min_thick=rcc_min_thick)
+        rcc_geom, _ = _split_rcc_vs_masonry(walls_in_slab, rcc_min_thick=rcc_min_thick)
+        if not marked.is_empty:
+            rcc_geom = unary_union([rcc_geom, marked])
+    masonry_geom = walls_in_slab.difference(rcc_geom) if not rcc_geom.is_empty else walls_in_slab
     # RCC walls run slab-soffit to slab-top: clear height (the slab depth is in RCC-01), and
     # shear walls are not reduced by window openings.
     rcc_wall_cum = rcc_geom.area * clear_height
@@ -347,16 +367,32 @@ def compute_industrial_boq(
         ext_plaster_sqm += max(0.0, facade_outline_m - ext_wall_face_m) * max(0.0, floor_height - 2.10)
     ceiling_paint_sqm = net_carpet_sqm
 
-    # 6. Provisional Doors, Windows, Railings, Kitchen & MEP quantities
+    # 6. Doors, Windows, Railings, Kitchen & MEP quantities
     n_main_doors = flats_n
     n_int_doors = max(bed_count, flats_n * 2)
     n_toilet_doors = max(toilet_count, flats_n * 2)
+    n_fire_doors = 0
     # Window allowance = opening % of the GROSS façade. With gap-drawn openings the measured wall
     # faces are already net of windows, so use the slab outline as the gross façade length.
     facade_gross_m = facade_outline_m if openings_as_gaps else ext_wall_face_m
     win_slider_sqm = facade_gross_m * floor_height * (ext_opening_pct / 100.0)
     railing_rmt = max(balcony_count * 3.5, flats_n * 4.0)
     granite_frame_rmt = (n_toilet_doors * 5.2) + (win_slider_sqm * 1.4)
+    # Drawing has a Schedule of Openings + tags -> exact counts and sizes replace the allowances.
+    opening_basis = "Provisional"
+    ops = {c: o for c, o in (openings or {}).items() if o.get("count", 0) > 0}
+    if ops:
+        opening_basis = "CAD Schedule"
+        doors = [o for o in ops.values() if o["kind"] == "door"]
+        n_main_doors = sum(o["count"] for o in doors if o["w"] >= 1.0)
+        n_int_doors = sum(o["count"] for o in doors if 0.8 <= o["w"] < 1.0)
+        n_toilet_doors = sum(o["count"] for o in doors if o["w"] < 0.8)
+        n_fire_doors = sum(o["count"] for o in ops.values() if o["kind"] == "fire")
+        glazed = [o for o in ops.values() if o["kind"] in ("window", "slider")]
+        win_slider_sqm = sum(o["count"] * o["w"] * o["h"] for o in glazed)
+        # granite: toilet-door frames (2 jambs + head) + window sills
+        granite_frame_rmt = sum(o["count"] * (2 * o["h"] + o["w"]) for o in doors if o["w"] < 0.8) + \
+            sum(o["count"] * o["w"] for o in ops.values() if o["kind"] == "window")
 
     parsed_text_sqm, dims_matched, dims_total = _parse_label_areas(room_labels)
     # Keep labeled-room carpet area available for single-flat layouts that include external passages/shafts
@@ -365,11 +401,14 @@ def compute_industrial_boq(
     # Core Civil & Finishes Items (always active)
     raw_items = [
         ("RCC-01", "Structure (RCC)", "RCC Floor Slab Concrete (M30 RMC, pumped & vibrated)", "CAD Measured", "cu.m", rcc_slab_cum, 3.0, False),
-        ("RCC-02", "Structure (RCC)", (f"RCC Shear Walls & Columns (>= {int(rcc_min_thick*1000)}mm, M35 RMC)" if wall_structure != "none" else "RCC Shear Walls & Columns — not in this architectural drawing (take from R.C.C. consultant's drawings)"), "CAD Measured", "cu.m", rcc_wall_cum, 3.0, False),
+        ("RCC-02", "Structure (RCC)", {
+            "none": "RCC Shear Walls & Columns — none billed (set as all non-structural)",
+            "marked": f"RCC Shear & Lift-Core Walls — X-marked in drawing ({len(rcc_marked or [])} walls, M35 RMC); columns per structural drg.",
+        }.get(wall_structure, f"RCC Shear Walls & Columns (>= {int(rcc_min_thick*1000)}mm, M35 RMC)"), "CAD Measured", "cu.m", rcc_wall_cum, 3.0, False),
         ("RCC-03", "Structure (RCC)", "Reinforcement Steel Fe500D (95 kg/m³ slab, 140 kg/m³ walls)", "Thumb-Rule", "MT", rebar_net_mt, 4.0, False),
         ("RCC-04", "Structure (RCC)", "Centering & Shuttering (Slab Soffit + RCC Wall Faces)", "CAD Measured", "sq.m", shuttering_sqm, 2.0, False),
         ("RCC-05", "Structure (RCC)", "Drop Beams & Staircase Waist Slab Allowance (15% of slab, incl. steel)", "Provisional", "cu.m", beams_stair_cum, 3.0, True),
-        ("MSN-01", "Masonry", (f"AAC Blockwork Partitions (< {int(rcc_min_thick*1000)}mm, w/ block adhesive)" if wall_structure != "none" else "AAC Blockwork Walls — all non-structural walls, 100–200mm (w/ block adhesive)"), "CAD Measured", "sq.m", masonry_area_sqm, 5.0, False),
+        ("MSN-01", "Masonry", (f"AAC Blockwork Partitions (< {int(rcc_min_thick*1000)}mm, w/ block adhesive)" if wall_structure == "thickness" else "AAC Blockwork Walls — all non-structural walls, 100–200mm (w/ block adhesive)"), "CAD Measured", "sq.m", masonry_area_sqm, 5.0, False),
         ("FLR-01", "Flooring", "Main Vitrified Tile Flooring (600×1200 GVT, Living/Bed/Kitchen/Lobby)", "CAD Measured", "sq.m", main_vitrified_sqm, 7.0, False),
         ("FLR-02", "Flooring", "Anti-Skid Ceramic Toilet Flooring (300×300mm)", "CAD Measured", "sq.m", toilet_sqm, 8.0, False),
         ("FLR-03", "Flooring", "Balcony / Sitout Anti-Skid Flooring", "CAD Measured", "sq.m", sitout_sqm, 7.0, False),
@@ -382,12 +421,13 @@ def compute_industrial_boq(
         ("FIN-03", "Finishes", "Ceiling Putty + Primer + OBD Paint", "CAD Measured", "sq.m", ceiling_paint_sqm, 5.0, False),
         ("FIN-04", "Finishes", "External Sand-Faced Plaster + Acrylic Weathercoat Paint", "CAD Measured", "sq.m", ext_plaster_sqm, 5.0, False),
         # Provisional Turnkey Additions
-        ("DRW-01", "Doors & Windows", f"Main Entrance Doors w/ Veneer, Frame & Hardware ({flats_n} flats/flr)", "Provisional", "Nos", n_main_doors, 0.0, True),
-        ("DRW-02", "Doors & Windows", "Internal Bedroom Flush Doors w/ Frame & Hardware", "Provisional", "Nos", n_int_doors, 0.0, True),
-        ("DRW-03", "Doors & Windows", "Toilet WPC/FRP Waterproof Doors w/ Granite Frame", "Provisional", "Nos", n_toilet_doors, 0.0, True),
-        ("DRW-04", "Doors & Windows", f"UPVC / Aluminium Sliding Doors & Windows ({ext_opening_pct:.0f}% ext. openings)", "Provisional", "sq.m", win_slider_sqm, 3.0, True),
+        ("DRW-01", "Doors & Windows", ("Main Entrance Doors w/ Veneer, Frame & Hardware (≥1000mm, per opening schedule)" if ops else f"Main Entrance Doors w/ Veneer, Frame & Hardware ({flats_n} flats/flr)"), opening_basis, "Nos", n_main_doors, 0.0, True),
+        ("DRW-02", "Doors & Windows", ("Internal Flush Doors w/ Frame & Hardware (800–999mm, per schedule)" if ops else "Internal Bedroom Flush Doors w/ Frame & Hardware"), opening_basis, "Nos", n_int_doors, 0.0, True),
+        ("DRW-03", "Doors & Windows", ("Toilet WPC/FRP Waterproof Doors w/ Granite Frame (<800mm, per schedule)" if ops else "Toilet WPC/FRP Waterproof Doors w/ Granite Frame"), opening_basis, "Nos", n_toilet_doors, 0.0, True),
+        ("DRW-04", "Doors & Windows", ("UPVC / Aluminium Windows, Ventilators & Sliding Doors (sizes × tag counts from schedule)" if ops else f"UPVC / Aluminium Sliding Doors & Windows ({ext_opening_pct:.0f}% ext. openings)"), opening_basis, "sq.m", win_slider_sqm, 3.0, True),
         ("DRW-05", "Doors & Windows", "Balcony Toughened Glass / MS Safety Railings", "Provisional", "RMT", railing_rmt, 2.0, True),
-        ("DRW-06", "Doors & Windows", "Granite Window Sills & Door Jamb Frames", "Provisional", "RMT", granite_frame_rmt, 5.0, True),
+        ("DRW-06", "Doors & Windows", "Granite Window Sills & Door Jamb Frames", opening_basis, "RMT", granite_frame_rmt, 5.0, True),
+        ("DRW-07", "Doors & Windows", "Fire-Rated Doors (2-hr, frame & panic hardware)", opening_basis, "Nos", n_fire_doors, 0.0, True),
         ("KIT-01", "Kitchen & Fixtures", "Granite Kitchen Otta, Dado, SS Sink & Hardware", "Provisional", "Flat", flats_n, 0.0, True),
         ("MEP-01", "MEP & Lifts (Prov.)", "Internal Electrical, Concealed Wiring, Switches & DB Allowance", "Provisional", "sq.ft", gross_slab_sqft, 0.0, True),
         ("MEP-02", "MEP & Lifts (Prov.)", "Plumbing, CPVC/UPVC Piping, Sanitaryware & CP Fittings Allowance", "Provisional", "Flat", flats_n, 0.0, True),
@@ -437,6 +477,7 @@ def compute_industrial_boq(
                 "masonry_vol_net_cum": round(masonry_vol_cum, 3),
                 "wall_structure": wall_structure,
                 "openings_as_gaps": bool(openings_as_gaps),
+                "openings_schedule": {c: {"w": o["w"], "h": o["h"], "count": o["count"], "kind": o["kind"]} for c, o in ops.items()},
                 "facade_wall_ratio": round(facade_wall_ratio, 3),
                 "structure_note": structure_note,
                 "parsed_cad_text_sqm": parsed_text_sqm,
@@ -549,7 +590,11 @@ def recalculate_boq_totals(
     s["scope"] = _build_scope_notes(inc_prov, single_unit=is_single)
     if s.get("wall_structure") == "none":
         s["scope"]["exclusions"] = s["scope"]["exclusions"] + [
-            "RCC shear walls & columns: not shown in this architectural plan — all drawn walls billed as AAC; add structural RCC from the R.C.C. consultant's drawings."
+            "RCC shear walls & columns: set as not in this plan — all drawn walls billed as AAC; add structural RCC from the R.C.C. consultant's drawings."
+        ]
+    elif s.get("wall_structure") == "marked":
+        s["scope"]["exclusions"] = s["scope"]["exclusions"] + [
+            "RCC columns & beams: not shown in this architectural plan — take from the R.C.C. consultant's drawings (X-marked shear / lift-core walls ARE included in RCC-02)."
         ]
 
     trade_totals = {}

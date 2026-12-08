@@ -83,3 +83,45 @@ def test_pdf_plan_taller_than_75pct_of_page_is_kept():
     audit, s, _ = _boq(main.parse_pdf_to_3d(doc.tobytes(), 3.0, 50, 0, 0.04, 0.045, 1.5, layer, "", "", ""))
     assert (audit["width_m"], audit["depth_m"]) == (10.0, 8.0)
     assert s["gross_slab_sqm"] == pytest.approx(GROSS, abs=0.05)
+
+
+def _a1_sheet_with_frame(x_symbol=False, separate_frame=True):
+    """A1 sheet (1:100) whose frame stops above a bottom title strip: 97% wide, 82% tall,
+    drawn in the SAME stroke style as the double-line walls (worst case)."""
+    W, H = 2384, 1684
+    doc = pymupdf.open()
+    pg = doc.new_page(width=W, height=H)
+    k = 72 / 25.4 / 100 * 1000          # pt per metre at 1:100
+    if separate_frame:
+        fr = pg.new_shape()
+        fr.draw_rect(pymupdf.Rect(W * 0.015, H * 0.02, W * 0.985, H * 0.84))
+        fr.finish(color=(0, 0, 0), width=0.5)
+        fr.commit()
+    sh = pg.new_shape()
+    if not separate_frame:   # frame merged into the same path as the walls
+        sh.draw_rect(pymupdf.Rect(W * 0.015, H * 0.02, W * 0.985, H * 0.84))
+    ox, oy = 700, 400
+    P = lambda x, y: (ox + x * k, oy + (8 - y) * k)
+    segs = [((0, 0), (10, 0)), ((10, 0), (10, 8)), ((10, 8), (0, 8)), ((0, 8), (0, 0)),
+            ((.23, .23), (9.77, .23)), ((9.77, .23), (9.77, 7.77)), ((9.77, 7.77), (.23, 7.77)), ((.23, 7.77), (.23, .23)),
+            ((5, .23), (5, 3.5)), ((5.115, .23), (5.115, 3.5)), ((5, 4.5), (5, 7.77)), ((5.115, 4.5), (5.115, 7.77)),
+            ((5, 3.5), (5.115, 3.5)), ((5, 4.5), (5.115, 4.5))]
+    if x_symbol:   # X drawn across the 1 m partition opening (opening / beam symbol)
+        segs += [((5, 3.5), (5.115, 4.5)), ((5.115, 3.5), (5, 4.5))]
+    for a, b in segs:
+        sh.draw_line(P(*a), P(*b))
+    sh.finish(color=(0, 0, 0), width=0.5)
+    sh.commit()
+    return doc.tobytes()
+
+
+@pytest.mark.parametrize("x_symbol,separate_frame", [(False, True), (True, True), (False, False)],
+                         ids=["frame_own_path", "x_symbol_in_opening", "frame_merged_into_wall_path"])
+def test_pdf_sheet_frame_in_wall_style_is_ignored(x_symbol, separate_frame):
+    b = _a1_sheet_with_frame(x_symbol, separate_frame)
+    layer = main.inspect_pdf(b)["layers"][0]["layer"]
+    audit, s, items = _boq(main.parse_pdf_to_3d(b, 3.0, 100, 0, 0.04, 0.045, 1.5, layer, "", "", ""))
+    assert (audit["width_m"], audit["depth_m"]) == (10.0, 8.0)       # frame not taken as a wall
+    assert s["gross_slab_sqm"] == pytest.approx(GROSS, abs=0.05)
+    assert s["wall_footprint_sqm"] == pytest.approx(WALLS, abs=0.05)  # X symbol adds no wall
+    assert items["FIN-04"] == pytest.approx(EXT_PLASTER, abs=0.5)

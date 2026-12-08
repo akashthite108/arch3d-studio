@@ -128,10 +128,50 @@ def rect_dims(poly: Polygon):
     return max(d1, d2), min(d1, d2)
 
 
-def is_sheet_border_or_titleblock(rect, page_w: float, page_h: float) -> bool:
-    """Filters out A0/A1 outer page frames and right-hand CAD title blocks."""
+def _is_frame_path(d, page_w: float, page_h: float) -> bool:
+    """A drawing frame / viewport border: a few long, axis-aligned segments only.
+
+    A floor plan exported as one path has many short segments, so it never matches.
+    """
+    items = d.get("items") or []
+    if not items or len(items) > 16 or d.get("fill") is not None:
+        return False
+    for it in items:
+        if it[0] == "re":
+            r = it[1]
+            if r.width < page_w * 0.4 or r.height < page_h * 0.4:
+                return False
+        elif it[0] == "l":
+            p1, p2 = it[1], it[2]
+            dx, dy = abs(p2.x - p1.x), abs(p2.y - p1.y)
+            if dx > 0.5 and dy > 0.5:
+                return False  # diagonal -> not a frame
+            if max(dx, dy) < min(page_w, page_h) * 0.4:
+                return False  # short segment -> part of a drawing
+        elif it[0] == "qu":
+            q = it[1].rect
+            if q.width < page_w * 0.4 or q.height < page_h * 0.4:
+                return False
+        else:
+            return False
+    return True
+
+
+def is_sheet_border_or_titleblock(rect, page_w: float, page_h: float, d=None) -> bool:
+    """Filters out A0/A1 outer page frames, inner viewport frames and right-hand CAD title blocks."""
     if rect is None:
         return False
+    if page_w > 1200 and rect.x0 > page_w * 0.87:
+        return True
+    # Anything spanning nearly the whole page in BOTH directions is the sheet frame.
+    if rect.width > page_w * 0.85 and rect.height > page_h * 0.85:
+        return True
+    # A plain rectangle covering most of the page (e.g. a frame that stops above a bottom
+    # title strip) is also a frame. Real plans drawn as a single path are kept because they
+    # are made of many short segments.
+    if d is not None and rect.width > page_w * 0.6 and rect.height > page_h * 0.6 and _is_frame_path(d, page_w, page_h):
+        return True
+    return False
     if page_w > 1200 and rect.x0 > page_w * 0.87:
         return True
     # A sheet frame spans nearly the whole page in BOTH directions. Large plans drawn as a
@@ -379,9 +419,59 @@ def double_line_wall_faces(lines, max_wall_thick: float = DOUBLE_LINE_MAX_WALL):
 
     faces = []
     for f in polygonize(unary_union(lines + caps)):
-        if f.area > 1e-4 and is_real_wall(f, max_wall_thick):
+        if f.area > 1e-4 and is_real_wall(f, max_wall_thick) and _min_corner_angle(f) >= 20.0:
             faces.append(f)
     return faces
+
+
+def _drop_opening_symbols(lines, faces_u, tol_deg: float = 1.5):
+    """Removes diagonal symbol lines (e.g. an X across a wall opening) that only connect
+    two solid wall faces. Lines aligned with the plan grid (single-line walls) are kept."""
+    if not lines or faces_u.is_empty:
+        return lines
+    # Dominant plan orientation from the solid wall faces' edges (angle mod 90, length-weighted)
+    hist = {}
+    for p in extract_polys(faces_u):
+        c = list(p.exterior.coords)
+        for a, b in zip(c, c[1:]):
+            L = math.hypot(b[0] - a[0], b[1] - a[1])
+            if L > 0.3:
+                ang = round(math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) % 90.0, 1) % 90.0
+                hist[ang] = hist.get(ang, 0.0) + L
+    if not hist:
+        return lines
+    dom = max(hist, key=hist.get)
+    edge = faces_u.buffer(0.005)
+    kept = []
+    for ln in lines:
+        c = list(ln.coords)
+        if len(c) == 2 and edge.contains(Point(c[0])) and edge.contains(Point(c[-1])):
+            ang = math.degrees(math.atan2(c[1][1] - c[0][1], c[1][0] - c[0][0])) % 90.0
+            dev = min(abs(ang - dom), 90.0 - abs(ang - dom))
+            if dev > tol_deg:
+                continue  # diagonal connector between wall faces -> opening symbol, not a wall
+        kept.append(ln)
+    return kept
+
+
+def _min_corner_angle(poly: Polygon) -> float:
+    """Sharpest corner of a polygon in degrees. Real wall faces have ~90° (or 45°) corners;
+    slivers between crossing symbol lines (an X across an opening) have very acute tips."""
+    best = 180.0
+    for ring in [poly.exterior] + list(poly.interiors):
+        c = list(ring.simplify(0.003).coords)[:-1]
+        n = len(c)
+        if n < 3:
+            continue
+        for i in range(n):
+            ax, ay = c[i - 1][0] - c[i][0], c[i - 1][1] - c[i][1]
+            bx, by = c[(i + 1) % n][0] - c[i][0], c[(i + 1) % n][1] - c[i][1]
+            la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+            if la < 1e-9 or lb < 1e-9:
+                continue
+            cosv = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+            best = min(best, math.degrees(math.acos(cosv)))
+    return best
 
 
 def build_3d_scene_from_geometry(
@@ -436,8 +526,10 @@ def build_3d_scene_from_geometry(
             dl_faces = double_line_wall_faces(straight_lines)
             if dl_faces:
                 wall_polys.extend(dl_faces)
-                covered = unary_union(dl_faces).buffer(0.003)
+                faces_u = unary_union(dl_faces)
+                covered = faces_u.buffer(0.003)
                 straight_lines = [ln for ln in straight_lines if not covered.contains(ln)]
+                straight_lines = _drop_opening_symbols(straight_lines, faces_u)
         if straight_lines:
             # Remaining single-line walls / near-miss linework: legacy thin-strip + seal.
             mas_raw = unary_union([ln.buffer(line_thickness / 2.0, cap_style=2, join_style=2) for ln in straight_lines])
@@ -658,7 +750,7 @@ def parse_pdf_to_3d(
     toilet_floors, wash_floors, sitout_floors = [], [], []
 
     for d in page.get_drawings():
-        if is_sheet_border_or_titleblock(d.get("rect"), page_w, page_h):
+        if is_sheet_border_or_titleblock(d.get("rect"), page_w, page_h, d):
             continue
 
         key, col = pdf_style_key(d)
@@ -727,6 +819,8 @@ def parse_pdf_to_3d(
                         door_leaf_lines.append(ln)
             elif op == "re":
                 r = item[1]
+                if not is_fill and r.width > page_w * 0.6 and r.height > page_h * 0.6:
+                    continue  # frame rectangle merged into a drawing path; no wall is this shape
                 x1, y1 = r.x0 * scale, (page_h - r.y1) * scale
                 x2, y2 = r.x1 * scale, (page_h - r.y0) * scale
                 poly = Polygon([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
@@ -755,6 +849,15 @@ def parse_pdf_to_3d(
                     (q.lr.x * scale, (page_h - q.lr.y) * scale),
                     (q.ll.x * scale, (page_h - q.ll.y) * scale),
                 ]
+                if not is_fill:
+                    # Stroked quad = four outline edges (PyMuPDF merges closed line loops into
+                    # 'qu'); treat like stroked 're', never as a solid block.
+                    q_span = max(math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2]))
+                    if in_wall and q_span >= 0.08:
+                        masonry_lines.append(LineString(pts + [pts[0]]))
+                    elif in_win and 0.25 <= q_span <= 4.5:
+                        window_lines.append(LineString(pts + [pts[0]]))
+                    continue
                 poly = Polygon(pts)
                 if poly.is_valid and poly.area > 1e-5:
                     if in_wall and is_real_wall(poly, max_wall_thick):

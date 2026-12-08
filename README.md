@@ -34,6 +34,12 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 - **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
 - **Walkthrough**: click **Walkthrough** (studio and the shared client HTML). W A S D / arrow keys move, mouse looks, Shift runs, Esc exits. Eye height 1.6 m; walls block you (window sills too), doors don't. Needs a desktop browser with a mouse.
 
+## Automatic interiors
+Every labelled room is furnished automatically (generated from the drawing — no downloaded models), and **Interiors: ON / OFF** shows or hides it in the studio and the client page:
+- Bedroom: bed (size by room width), bedside tables, wardrobe · Living: sofa, coffee table, rug, TV unit, plant · Dining: 4- or 6-seat table with chairs · Kitchen: L-counter with sink, hob, wall cabinets, fridge · Toilet: WC, basin with mirror, shower · Balcony: table, chairs, plants · Lobby: shoe cabinet · Study: desk · Utility: washing machine.
+- Room outlines come from the label, the surrounding walls and the printed room size; items never block a door, tall items never stand in front of a window, and anything that would cut into a wall is dropped. Furniture blocks you in the walkthrough.
+- The furniture is for visualisation only — it does not change the BOQ.
+
 ## Tests
 ```cmd
 pip install pytest

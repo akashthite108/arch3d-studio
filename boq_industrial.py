@@ -172,6 +172,39 @@ def _external_face_length(walls, footprint, ray_len: float = 3.0, step: float = 
     return total
 
 
+def _centreline_length(geom) -> float:
+    """Wall centreline length. For each wall piece treat it as the rectangle with the same
+    area A and perimeter P: L = (P/2 + sqrt((P/2)^2 - 4A)) / 2. Using P/2 alone overcounts one
+    wall thickness per piece, which adds up on plans with hundreds of short wall pieces."""
+    total = 0.0
+    for p in _extract_polys(geom):
+        h, a = p.length / 2.0, p.area
+        disc = h * h - 4.0 * a
+        total += (h + math.sqrt(disc)) / 2.0 if disc > 0 else h / 2.0
+    return total
+
+
+def _build_materials(q, masonry_vol_net, num_floors):
+    """Site material takeoff from the CURRENT procurement quantities (q: code -> procure qty)."""
+    g = lambda c: float(q.get(c, 0.0) or 0.0)
+    aac_vol_proc = round(masonry_vol_net * 1.05, 2)
+    raw = [
+        ("Ready-Mix Concrete (M30/M35 RMC — Slab & Shear Walls)", "cu.m", round(g("RCC-01") + g("RCC-02"), 2)),
+        ("Reinforcement Steel (Fe500D — Thumb-Rule)", "MT", g("RCC-03")),
+        ("AAC Blocks (600×200×150mm equiv.)", "Nos", math.ceil(aac_vol_proc / 0.018) if aac_vol_proc > 0 else 0),
+        ("AAC Block Jointing Adhesive (40kg Bags)", "Bags", math.ceil(g("MSN-01") / 12.0) if g("MSN-01") > 0 else 0),
+        ("Vitrified Floor Tiles 600×1200 (Boxes @ 1.44 m²)", "Boxes", math.ceil(g("FLR-01") / 1.44)),
+        ("Anti-Skid Floor Tiles 300×300 (Boxes @ 0.90 m²)", "Boxes", math.ceil((g("FLR-02") + g("FLR-03") + g("FLR-04")) / 0.90)),
+        ("Wall Dado Tiles 300×600 (Boxes @ 1.08 m²)", "Boxes", math.ceil(g("FLR-05") / 1.08)),
+        ("OPC/PPC Cement (50kg Bags — Ext Plaster & Bedding)", "Bags", math.ceil(g("FIN-04") * 0.18 + (g("FLR-01") + g("FLR-02") + g("FLR-03") + g("FLR-04")) * 0.22)),
+        ("Gypsum Plaster (25kg Bags @ 2.2 m²/bag)", "Bags", math.ceil(g("FIN-01") / 2.2)),
+        ("Wall Putty (40kg Bags @ 22 m²/bag)", "Bags", math.ceil((g("FIN-02") + g("FIN-03")) / 22.0)),
+        ("Interior Emulsion & Ceiling Paint (2 Coats)", "Liters", math.ceil((g("FIN-02") + g("FIN-03")) / 6.5)),
+        ("Exterior Weathercoat Paint (2 Coats)", "Liters", math.ceil(g("FIN-04") / 5.5)),
+    ]
+    return [{"material": m, "unit": u, "qty_1_flr": qq, "qty_total": round(qq * num_floors, 2)} for m, u, qq in raw]
+
+
 def compute_industrial_boq(
     walls_union,
     solid_footprint,
@@ -185,6 +218,9 @@ def compute_industrial_boq(
     ext_opening_pct: float = 18.0,
     int_opening_pct: float = 12.0,
     rcc_min_thick: float = 0.175,
+    wall_structure: str = "thickness",
+    structure_note: str = "",
+    openings_as_gaps: bool = False,
     cx: float = 0.0,
     cy: float = 0.0,
     num_floors: int = 1,
@@ -211,8 +247,7 @@ def compute_industrial_boq(
                 pass
 
     clear_height = max(floor_height - slab_thickness, 2.10)
-    ext_factor = max(0.0, 1.0 - (ext_opening_pct / 100.0))
-    int_factor = max(0.0, 1.0 - (int_opening_pct / 100.0))
+    _ext_pct, _int_pct = ext_opening_pct, int_opening_pct  # factors set once wall faces are known
 
     # 1. Footprint & Flooring Breakdown
     gross_slab_sqm = solid_footprint.area if solid_footprint and not solid_footprint.is_empty else 0.0
@@ -263,23 +298,37 @@ def compute_industrial_boq(
     main_vitrified_sqm = max(0.0, net_carpet_sqm - wet_total_sqm)
 
     # 2. Structural RCC vs. AAC Partition Masonry
-    rcc_geom, masonry_geom = _split_rcc_vs_masonry(walls_in_slab, rcc_min_thick=rcc_min_thick)
-    rcc_wall_cum = rcc_geom.area * floor_height * ext_factor
+    # External wall face (ray-cast) and the gross façade (slab outline). A continuous façade has
+    # ext face ~ outline; when doors/windows are drawn as gaps in the walls (normal CAD practice)
+    # the measured faces already exclude the openings, so the % deductions must not be applied again.
+    ext_wall_face_m = _external_face_length(walls_in_slab, solid_footprint)
+    facade_outline_m = sum(p.exterior.length for p in _extract_polys(solid_footprint))
+    facade_wall_ratio = ext_wall_face_m / facade_outline_m if facade_outline_m > 0 else 1.0
+    openings_as_gaps = bool(openings_as_gaps or facade_wall_ratio < 0.90)
+    ext_factor = 1.0 if openings_as_gaps else max(0.0, 1.0 - (_ext_pct / 100.0))
+    int_factor = 1.0 if openings_as_gaps else max(0.0, 1.0 - (_int_pct / 100.0))
+
+    # wall_structure: "thickness" -> walls >= rcc_min_thick are RCC; "none" -> the drawing's walls
+    # are all non-structural masonry (RCC walls/columns come from the structural drawings).
+    if wall_structure == "none":
+        rcc_geom, masonry_geom = Polygon(), walls_in_slab
+    else:
+        rcc_geom, masonry_geom = _split_rcc_vs_masonry(walls_in_slab, rcc_min_thick=rcc_min_thick)
+    # RCC walls run slab-soffit to slab-top: clear height (the slab depth is in RCC-01), and
+    # shear walls are not reduced by window openings.
+    rcc_wall_cum = rcc_geom.area * clear_height
     rcc_slab_cum = gross_slab_sqm * slab_thickness
     beams_stair_cum = rcc_slab_cum * 0.15  # Provisional 15% for drop beams & staircase waist slab
 
     rebar_net_mt = (rcc_slab_cum * 0.095) + (rcc_wall_cum * 0.140)
-    shuttering_sqm = gross_slab_sqm + (rcc_geom.length * floor_height * ext_factor)
+    shuttering_sqm = gross_slab_sqm + (rcc_geom.length * clear_height)
 
-    masonry_area_sqm = (masonry_geom.length / 2.0) * clear_height * int_factor
+    masonry_area_sqm = _centreline_length(masonry_geom) * clear_height * int_factor
     masonry_vol_cum = masonry_geom.area * clear_height * int_factor
 
     # 3. External vs. Internal Wall Faces
     total_wall_face_m = walls_in_slab.length
-    # External face = wall faces that look OUT of the building: a short ray cast straight off
-    # the face (away from the wall) leaves the slab before hitting another wall. This counts
-    # walls set back behind balconies / recesses, and never the inner face of an outer wall.
-    ext_wall_face_m = _external_face_length(walls_in_slab, solid_footprint)
+    # (ext_wall_face_m computed above: ray-cast faces that look out of the building)
     int_wall_face_m = max(0.0, total_wall_face_m - ext_wall_face_m)
 
     # 4. Wet Area Dado, Waterproofing & Skirting
@@ -292,13 +341,20 @@ def compute_industrial_boq(
     # 5. Plaster & Painting
     int_plaster_sqm = max(0.0, (int_wall_face_m * clear_height * int_factor) - toilet_dado_sqm)
     ext_plaster_sqm = ext_wall_face_m * floor_height * ext_factor
+    if openings_as_gaps:
+        # Gap-drawn façade openings still have wall above them (lintel + slab edge, from the
+        # 2.10 m head height up to the next floor), which a plan cut never shows.
+        ext_plaster_sqm += max(0.0, facade_outline_m - ext_wall_face_m) * max(0.0, floor_height - 2.10)
     ceiling_paint_sqm = net_carpet_sqm
 
     # 6. Provisional Doors, Windows, Railings, Kitchen & MEP quantities
     n_main_doors = flats_n
     n_int_doors = max(bed_count, flats_n * 2)
     n_toilet_doors = max(toilet_count, flats_n * 2)
-    win_slider_sqm = ext_wall_face_m * floor_height * (ext_opening_pct / 100.0)
+    # Window allowance = opening % of the GROSS façade. With gap-drawn openings the measured wall
+    # faces are already net of windows, so use the slab outline as the gross façade length.
+    facade_gross_m = facade_outline_m if openings_as_gaps else ext_wall_face_m
+    win_slider_sqm = facade_gross_m * floor_height * (ext_opening_pct / 100.0)
     railing_rmt = max(balcony_count * 3.5, flats_n * 4.0)
     granite_frame_rmt = (n_toilet_doors * 5.2) + (win_slider_sqm * 1.4)
 
@@ -309,11 +365,11 @@ def compute_industrial_boq(
     # Core Civil & Finishes Items (always active)
     raw_items = [
         ("RCC-01", "Structure (RCC)", "RCC Floor Slab Concrete (M30 RMC, pumped & vibrated)", "CAD Measured", "cu.m", rcc_slab_cum, 3.0, False),
-        ("RCC-02", "Structure (RCC)", f"RCC Shear Walls & Columns (>= {int(rcc_min_thick*1000)}mm, M35 RMC)", "CAD Measured", "cu.m", rcc_wall_cum, 3.0, False),
+        ("RCC-02", "Structure (RCC)", (f"RCC Shear Walls & Columns (>= {int(rcc_min_thick*1000)}mm, M35 RMC)" if wall_structure != "none" else "RCC Shear Walls & Columns — not in this architectural drawing (take from R.C.C. consultant's drawings)"), "CAD Measured", "cu.m", rcc_wall_cum, 3.0, False),
         ("RCC-03", "Structure (RCC)", "Reinforcement Steel Fe500D (95 kg/m³ slab, 140 kg/m³ walls)", "Thumb-Rule", "MT", rebar_net_mt, 4.0, False),
         ("RCC-04", "Structure (RCC)", "Centering & Shuttering (Slab Soffit + RCC Wall Faces)", "CAD Measured", "sq.m", shuttering_sqm, 2.0, False),
         ("RCC-05", "Structure (RCC)", "Drop Beams & Staircase Waist Slab Allowance (15% of slab, incl. steel)", "Provisional", "cu.m", beams_stair_cum, 3.0, True),
-        ("MSN-01", "Masonry", f"AAC Blockwork Partitions (< {int(rcc_min_thick*1000)}mm, w/ block adhesive)", "CAD Measured", "sq.m", masonry_area_sqm, 5.0, False),
+        ("MSN-01", "Masonry", (f"AAC Blockwork Partitions (< {int(rcc_min_thick*1000)}mm, w/ block adhesive)" if wall_structure != "none" else "AAC Blockwork Walls — all non-structural walls, 100–200mm (w/ block adhesive)"), "CAD Measured", "sq.m", masonry_area_sqm, 5.0, False),
         ("FLR-01", "Flooring", "Main Vitrified Tile Flooring (600×1200 GVT, Living/Bed/Kitchen/Lobby)", "CAD Measured", "sq.m", main_vitrified_sqm, 7.0, False),
         ("FLR-02", "Flooring", "Anti-Skid Ceramic Toilet Flooring (300×300mm)", "CAD Measured", "sq.m", toilet_sqm, 8.0, False),
         ("FLR-03", "Flooring", "Balcony / Sitout Anti-Skid Flooring", "CAD Measured", "sq.m", sitout_sqm, 7.0, False),
@@ -363,25 +419,7 @@ def compute_industrial_boq(
             "amount_total": 0.0,
         })
 
-    aac_vol_proc = round(masonry_vol_cum * 1.05, 2)
-    materials_raw = [
-        ("Ready-Mix Concrete (M30/M35 RMC — Slab & Shear Walls)", "cu.m", round(qty_map["RCC-01"] + qty_map["RCC-02"], 2)),
-        ("Reinforcement Steel (Fe500D — Thumb-Rule)", "MT", qty_map["RCC-03"]),
-        ("AAC Blocks (600×200×150mm)", "Nos", math.ceil(aac_vol_proc / 0.018) if aac_vol_proc > 0 else 0),
-        ("AAC Block Jointing Adhesive (40kg Bags)", "Bags", math.ceil(qty_map["MSN-01"] / 12.0) if qty_map["MSN-01"] > 0 else 0),
-        ("Vitrified Floor Tiles 600×1200 (Boxes @ 1.44 m²)", "Boxes", math.ceil(qty_map["FLR-01"] / 1.44)),
-        ("Anti-Skid Floor Tiles 300×300 (Boxes @ 0.90 m²)", "Boxes", math.ceil((qty_map["FLR-02"] + qty_map["FLR-03"] + qty_map["FLR-04"]) / 0.90)),
-        ("Wall Dado Tiles 300×600 (Boxes @ 1.08 m²)", "Boxes", math.ceil(qty_map["FLR-05"] / 1.08)),
-        ("OPC/PPC Cement (50kg Bags — Ext Plaster & Bedding)", "Bags", math.ceil(qty_map["FIN-04"] * 0.18 + (qty_map["FLR-01"] + qty_map["FLR-02"] + qty_map["FLR-03"] + qty_map["FLR-04"]) * 0.22)),
-        ("Gypsum Plaster (25kg Bags @ 2.2 m²/bag)", "Bags", math.ceil(qty_map["FIN-01"] / 2.2)),
-        ("Wall Putty (40kg Bags @ 22 m²/bag)", "Bags", math.ceil((qty_map["FIN-02"] + qty_map["FIN-03"]) / 22.0)),
-        ("Interior Emulsion & Ceiling Paint (2 Coats)", "Liters", math.ceil((qty_map["FIN-02"] + qty_map["FIN-03"]) / 6.5)),
-        ("Exterior Weathercoat Paint (2 Coats)", "Liters", math.ceil(qty_map["FIN-04"] / 5.5)),
-    ]
-    materials = [
-        {"material": m, "unit": u, "qty_1_flr": q, "qty_total": round(q * num_floors, 2)}
-        for m, u, q in materials_raw
-    ]
+    materials = _build_materials({it["code"]: it["procure_qty"] for it in items}, masonry_vol_cum, num_floors)
 
     return recalculate_boq_totals(
         {
@@ -395,6 +433,12 @@ def compute_industrial_boq(
                 "net_carpet_sqm": round(net_carpet_sqm, 2),
                 "net_carpet_sqft": round(net_carpet_sqm * SQM_TO_SQFT, 1),
                 "wall_footprint_sqm": round(wall_footprint_sqm, 2),
+                "rcc_wall_footprint_sqm": round(rcc_geom.area, 2),
+                "masonry_vol_net_cum": round(masonry_vol_cum, 3),
+                "wall_structure": wall_structure,
+                "openings_as_gaps": bool(openings_as_gaps),
+                "facade_wall_ratio": round(facade_wall_ratio, 3),
+                "structure_note": structure_note,
                 "parsed_cad_text_sqm": parsed_text_sqm,
                 "dims_matched": dims_matched,
                 "dims_total": dims_total,
@@ -503,6 +547,10 @@ def recalculate_boq_totals(
     else:
         s["mode_label"] = "Typical-Floor Civil & Core Finishes Only"
     s["scope"] = _build_scope_notes(inc_prov, single_unit=is_single)
+    if s.get("wall_structure") == "none":
+        s["scope"]["exclusions"] = s["scope"]["exclusions"] + [
+            "RCC shear walls & columns: not shown in this architectural plan — all drawn walls billed as AAC; add structural RCC from the R.C.C. consultant's drawings."
+        ]
 
     trade_totals = {}
     direct_1 = 0.0
@@ -540,8 +588,13 @@ def recalculate_boq_totals(
             it["amount_1_flr"] = 0.0
             it["amount_total"] = 0.0
 
-    for mat in boq_data.get("materials", []):
-        mat["qty_total"] = round(mat["qty_1_flr"] * n, 2)
+    if "masonry_vol_net_cum" in s:
+        boq_data["materials"] = _build_materials(
+            {it["code"]: it["procure_qty"] for it in boq_data["items"]}, s["masonry_vol_net_cum"], n
+        )
+    else:
+        for mat in boq_data.get("materials", []):
+            mat["qty_total"] = round(mat["qty_1_flr"] * n, 2)
 
     cont_1 = round(direct_1 * cont_p / 100.0, 2)
     sub_1 = round(direct_1 + cont_1, 2)

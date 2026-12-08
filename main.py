@@ -326,6 +326,33 @@ def detect_dimension_scale(page):
     return round(1.0 / k, 2), int(keep.sum())
 
 
+def detect_wall_structure(text: str):
+    """Reads the wall legend. Returns ("none", reason) when every wall type is labelled
+    NON STRUCTURAL and nothing mentions RCC / shear walls / columns; else ("thickness", reason)."""
+    # Work line by line: a legend entry can wrap ("100MM THK. PARAPET NON" / "STRUCTURAL WALLS"),
+    # and PDF reading order may put other text between the two halves.
+    lines = [" ".join(l.upper().replace("\xa0", " ").split()) for l in str(text or "").splitlines()]
+    lines = [l for l in lines if l]
+    t = " ".join(lines)
+    orphan_non = sum(1 for l in lines if re.search(r"\bNON[\s-]*$", l))
+    neg = pos = 0
+    for l in lines:
+        for m in re.finditer(r"(NON[\s-]*)?STRUCTURAL\s+WALL", l):
+            if m.group(1):
+                neg += 1
+            elif m.start() == 0 and orphan_non > 0:   # continuation of a wrapped "... NON" line
+                orphan_non -= 1
+                neg += 1
+            else:
+                pos += 1
+    rcc = re.search(r"SHEAR\s*WALL|R\.?\s?C\.?\s?C\.?\s*(WALL|COLUMN)|\bCOLUMNS?\b|\bMIVAN\b", t)
+    if neg and not pos and not rcc:
+        return "none", f"Legend lists {neg} wall type(s), all NON STRUCTURAL — walls billed as AAC; RCC walls/columns excluded."
+    if rcc or pos:
+        return "thickness", "Legend mentions structural/RCC walls — walls at or above the RCC thickness are billed as RCC."
+    return "thickness", "No wall legend found — walls at or above the RCC thickness are billed as RCC."
+
+
 def inspect_pdf(file_bytes: bytes):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     page = doc[0]
@@ -351,8 +378,11 @@ def inspect_pdf(file_bytes: bytes):
         det_scale, det_n = detect_dimension_scale(page)
     except Exception:
         det_scale, det_n = None, 0
+    ws, ws_reason = detect_wall_structure(page.get_text())
     return {
         "mode": "pdf",
+        "wall_structure": ws,
+        "wall_structure_reason": ws_reason,
         "detected_scale": det_scale,
         "detected_scale_n": det_n,
         "total_paths": len(drawings),
@@ -597,6 +627,9 @@ def build_3d_scene_from_geometry(
     int_opening_pct: float = 12.0,
     void_markers=None,
     flats_per_floor: int = 0,
+    wall_structure: str = "thickness",
+    rcc_min_thick: float = 0.175,
+    structure_note: str = "",
 ):
     window_lines = window_lines or []
     door_leaf_lines = door_leaf_lines or []
@@ -777,6 +810,9 @@ def build_3d_scene_from_geometry(
         cx=cx,
         cy=cy,
         flats_per_floor=flats_per_floor,
+        wall_structure=wall_structure,
+        rcc_min_thick=rcc_min_thick,
+        structure_note=structure_note,
     )
 
     sunk_all = toilet_floors + wash_floors + sitout_floors
@@ -817,6 +853,7 @@ def build_3d_scene_from_geometry(
         "doors_detected": len(door_polys),
         "rooms_labeled": len(room_labels),
         "effective_scale_1_to": round(effective_scale, 2),
+        "openings_as_gaps": boq_report["summary"].get("openings_as_gaps", False),
     }
     return glb_bytes, audit, room_labels, boq_report
 
@@ -839,6 +876,8 @@ def parse_pdf_to_3d(
     ext_opening_pct: float = 18.0,
     int_opening_pct: float = 12.0,
     flats_per_floor: int = 0,
+    wall_structure: str = "auto",
+    rcc_min_thick: float = 0.175,
 ):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     page = doc[0]
@@ -850,6 +889,10 @@ def parse_pdf_to_3d(
         det_scale, det_n = detect_dimension_scale(page)
     except Exception:
         det_scale, det_n = None, 0
+    ws_auto, ws_reason = detect_wall_structure(page.get_text())
+    ws_used = ws_auto if wall_structure == "auto" else wall_structure
+    if wall_structure != "auto":
+        ws_reason = "Set manually: " + ("all walls non-structural (AAC)." if ws_used == "none" else f"walls >= {int(rcc_min_thick*1000)}mm billed as RCC.")
     used_scale = scale / PT_TO_METERS
     scale_warning = ""
     if det_scale and abs(used_scale / det_scale - 1.0) > 0.03:
@@ -1000,7 +1043,12 @@ def parse_pdf_to_3d(
         int_opening_pct=int_opening_pct,
         void_markers=extract_void_markers_pdf(page, scale, page_w, page_h),
         flats_per_floor=flats_per_floor,
+        wall_structure=ws_used,
+        rcc_min_thick=rcc_min_thick,
+        structure_note=ws_reason,
     )
+    result[1]["wall_structure"] = ws_used
+    result[1]["wall_structure_reason"] = ws_reason
     result[1]["detected_scale_1_to"] = det_scale
     result[1]["scale_warning"] = scale_warning
     return result
@@ -1022,6 +1070,8 @@ def parse_dxf_to_3d(
     ext_opening_pct: float = 18.0,
     int_opening_pct: float = 12.0,
     flats_per_floor: int = 0,
+    wall_structure: str = "auto",
+    rcc_min_thick: float = 0.175,
 ):
     if ezdxf is None:
         raise ValueError("ezdxf is not installed. Run: pip install ezdxf")
@@ -1048,6 +1098,7 @@ def parse_dxf_to_3d(
         rcc_polygons, masonry_lines = [], []
         toilet_floors, wash_floors, sitout_floors = [], [], []
         names, dims, void_markers = [], [], []
+        all_text = []
 
         for e in msp:
             etype = e.dxftype()
@@ -1060,6 +1111,7 @@ def parse_dxf_to_3d(
                     continue
                 pos = e.dxf.insert
                 mx, my = pos.x * unit_scale, pos.y * unit_scale
+                all_text.append(upper)
                 if is_void_text(upper):
                     void_markers.append((mx, my))
                 dim_str, rem = parse_dimension_text(upper)
@@ -1115,6 +1167,9 @@ def parse_dxf_to_3d(
                     if ln.length >= 0.08:
                         masonry_lines.append(ln)
 
+        dxf_ws, dxf_reason = detect_wall_structure("\n".join(all_text))
+        if wall_structure != "auto":
+            dxf_reason = "Set manually."
         return build_3d_scene_from_geometry(
             rcc_polygons,
             masonry_lines,
@@ -1131,6 +1186,9 @@ def parse_dxf_to_3d(
             int_opening_pct=int_opening_pct,
             void_markers=void_markers,
             flats_per_floor=flats_per_floor,
+            wall_structure=(dxf_ws if wall_structure == "auto" else wall_structure),
+            rcc_min_thick=rcc_min_thick,
+            structure_note=dxf_reason,
         )
     finally:
         if os.path.exists(tmp_path):
@@ -1173,6 +1231,8 @@ async def convert_file(
     gst_pct: float = Form(18.0),
     include_provisional: int = Form(1),
     flats_per_floor: int = Form(0),
+    wall_structure: str = Form("auto"),
+    rcc_min_thick: float = Form(0.175),
     selected_walls: str = Form(""),
     selected_windows: str = Form(""),
     selected_doors: str = Form(""),
@@ -1190,6 +1250,8 @@ async def convert_file(
                 selected_windows, selected_doors,
                 slab_thickness, ext_opening_pct, int_opening_pct,
                 flats_per_floor=flats_per_floor,
+                wall_structure=wall_structure if wall_structure in ("auto", "thickness", "none") else "auto",
+                rcc_min_thick=max(0.05, min(rcc_min_thick, 1.0)),
             )
         else:
             glb_bytes, audit, room_labels, boq_report = parse_pdf_to_3d(
@@ -1199,6 +1261,8 @@ async def convert_file(
                 selected_windows, selected_doors,
                 slab_thickness, ext_opening_pct, int_opening_pct,
                 flats_per_floor=flats_per_floor,
+                wall_structure=wall_structure if wall_structure in ("auto", "thickness", "none") else "auto",
+                rcc_min_thick=max(0.05, min(rcc_min_thick, 1.0)),
             )
         LATEST_GLB["bytes"] = glb_bytes
         LATEST_GLB["labels"] = room_labels
@@ -1607,6 +1671,20 @@ def index():
       <div style="flex:0 0 95px;">
         <label>Flats / Floor</label>
         <input type="number" id="flatsPerFloor" value="0" min="0" step="1" title="0 = auto-detect from Kitchen/Living labels (falls back to 1)" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Wall Structure</label>
+        <select id="wallStructure">
+          <option value="auto" selected>Auto (read drawing legend)</option>
+          <option value="none">All walls non-structural (AAC)</option>
+          <option value="thickness">Walls ≥ threshold are RCC</option>
+        </select>
+      </div>
+      <div style="flex:0 0 95px;">
+        <label>RCC ≥ (mm)</label>
+        <input type="number" id="rccMinMm" value="175" min="50" max="1000" step="5" />
       </div>
     </div>
     <div class="row">
@@ -2250,6 +2328,8 @@ def index():
     fd.append('gst_pct', document.getElementById('gstPct').value);
     fd.append('include_provisional', document.getElementById('boqMode').value);
     fd.append('flats_per_floor', document.getElementById('flatsPerFloor').value || '0');
+    fd.append('wall_structure', document.getElementById('wallStructure').value);
+    fd.append('rcc_min_thick', (parseFloat(document.getElementById('rccMinMm').value) || 175) / 1000);
     fd.append('selected_walls', walls.join('||'));
     fd.append('selected_windows', windows.join('||'));
     fd.append('selected_doors', doors.join('||'));
@@ -2269,6 +2349,8 @@ def index():
       Plan Size: <b>${a.width_m} m × ${a.depth_m} m × ${a.height_m} m</b><br/>
       Rooms Labeled: <b>${a.rooms_labeled}</b> | Scale: <b>1:${a.effective_scale_1_to}</b><br/>
       ${bs ? `Net Floor: <b>${bs.net_carpet_sqm} m²</b> (${bs.net_carpet_sqft} sq.ft)` : ''}
+      ${a.wall_structure_reason ? `<br/><span style="color:#93c5fd;">Walls: ${a.wall_structure_reason}</span>` : ''}
+      ${a.openings_as_gaps ? `<br/><span style="color:#93c5fd;">Openings are drawn as gaps in the walls — opening % deductions not applied again (window allowance uses the gross façade).</span>` : ''}
       ${a.scale_warning ? `<br/><span style="color:#f87171;font-weight:600;">⚠ ${a.scale_warning}</span>` : ''}
     `;
     document.getElementById('dlBtn').style.display = 'block';

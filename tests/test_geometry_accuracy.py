@@ -125,3 +125,53 @@ def test_pdf_sheet_frame_in_wall_style_is_ignored(x_symbol, separate_frame):
     assert s["gross_slab_sqm"] == pytest.approx(GROSS, abs=0.05)
     assert s["wall_footprint_sqm"] == pytest.approx(WALLS, abs=0.05)  # X symbol adds no wall
     assert items["FIN-04"] == pytest.approx(EXT_PLASTER, abs=0.5)
+
+
+# ---------------- structural walls, façade openings, materials ----------------
+
+def test_legend_wrapped_non_structural_is_detected():
+    text = ("LEGEND:-\n100MM THK. PARAPET NON\n200MM THK. NON STRUCTURAL WALLS\nSTRUCTURAL WALLS\n"
+            "150MM THK. NON STRUCTURAL WALLS\n* FOR STRUCTURAL DETAILS REFER R.C.C. CONSULTANT'S DRAWING")
+    assert main.detect_wall_structure(text)[0] == "none"
+    assert main.detect_wall_structure("230MM THK. STRUCTURAL WALLS\n115MM NON STRUCTURAL WALLS")[0] == "thickness"
+    assert main.detect_wall_structure("200MM RCC SHEAR WALL\n100MM NON STRUCTURAL WALLS")[0] == "thickness"
+    assert main.detect_wall_structure("LIVING ROOM\nKITCHEN")[0] == "thickness"
+
+
+def test_non_structural_mode_bills_all_walls_as_masonry(tmp_path):
+    b = _dxf_bytes(_filled_rects, tmp_path)
+    _, s_t, it_t = _boq(main.parse_dxf_to_3d(b, 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", "", wall_structure="thickness"))
+    _, s_n, it_n = _boq(main.parse_dxf_to_3d(b, 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", "", wall_structure="none"))
+    assert it_t["RCC-02"] > 0 and it_n["RCC-02"] == 0
+    assert it_n["MSN-01"] > it_t["MSN-01"]
+    assert s_n["wall_structure"] == "none"
+    # RCC walls use clear height (slab depth is in RCC-01) and no window deduction
+    rcc_area = s_t["rcc_wall_footprint_sqm"]
+    assert it_t["RCC-02"] == pytest.approx(rcc_area * (3.0 - 0.15), abs=0.05)
+
+
+def test_continuous_facade_keeps_opening_allowance_but_gap_facade_does_not(tmp_path):
+    # Continuous outer walls (no openings drawn) -> the 18% assumption still applies.
+    _, s, items = _boq(main.parse_dxf_to_3d(_dxf_bytes(_filled_rects, tmp_path), 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", ""))
+    assert s["openings_as_gaps"] is False and items["FIN-04"] == pytest.approx(EXT_PLASTER, abs=0.5)
+
+    # Same plan with 2 window gaps of 2 m (top and bottom walls) -> openings already excluded.
+    def gaps(msp):
+        r = lambda x1, y1, x2, y2: msp.add_lwpolyline([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], close=True, dxfattribs={"layer": "WALLS"})
+        r(0, 0, 4000, 230); r(6000, 0, 10000, 230); r(0, 7770, 4000, 8000); r(6000, 7770, 10000, 8000)
+        r(0, 230, 230, 7770); r(9770, 230, 10000, 7770)
+        r(5000, 230, 5115, 3500); r(5000, 4500, 5115, 7770)
+    _, s2, it2 = _boq(main.parse_dxf_to_3d(_dxf_bytes(gaps, tmp_path), 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", ""))
+    assert s2["openings_as_gaps"] is True
+    solid_face = 36.0 - 2 * 2.0                       # 32 m of external wall face
+    expected = solid_face * 3.0 + 4.0 * (3.0 - 2.10)  # + lintel/slab-edge strip over the 4 m of openings
+    assert it2["FIN-04"] == pytest.approx(expected, abs=1.0)
+
+
+def test_material_takeoff_follows_mode(tmp_path):
+    _, _, _, boq = main.parse_dxf_to_3d(_dxf_bytes(_filled_rects, tmp_path), 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", "")
+    mats = lambda: {m["material"]: m["qty_1_flr"] for m in boq["materials"]}
+    before = mats()["Exterior Weathercoat Paint (2 Coats)"]
+    main.recalculate_boq_totals(boq, single_unit=True)   # single flat: façade halved
+    after = mats()["Exterior Weathercoat Paint (2 Coats)"]
+    assert after < before

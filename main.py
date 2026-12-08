@@ -276,6 +276,56 @@ def extract_room_labels(page, scale: float, page_w: float, page_h: float, cx: fl
     return match_names_and_dims(names, dims, cx, cy)
 
 
+def detect_dimension_scale(page):
+    """Reads the drawing's own dimension strings (e.g. '3250' written on a dimension line)
+    and fits paper length = value / scale + overshoot. Returns (scale_1_to, n_used) or
+    (None, n). Catches PDFs plotted 'fit to sheet' whose title block still says 1:100."""
+    import numpy as np
+
+    words = [w for w in page.get_text("words") if re.fullmatch(r"\d{3,6}", w[4])]
+    if len(words) < 12:
+        return None, len(words)
+    hz, vt = [], []
+    for dr in page.get_drawings():
+        for it in dr.get("items", []):
+            if it[0] != "l":
+                continue
+            a, b = it[1], it[2]
+            if abs(a.y - b.y) < 0.3 and abs(a.x - b.x) > 3:
+                hz.append((min(a.x, b.x), max(a.x, b.x), a.y))
+            elif abs(a.x - b.x) < 0.3 and abs(a.y - b.y) > 3:
+                vt.append((min(a.y, b.y), max(a.y, b.y), a.x))
+    vals, lens = [], []
+    for w in words:
+        v = int(w[4])
+        if not 100 <= v <= 200000:
+            continue
+        cx, cy = (w[0] + w[2]) / 2.0, (w[1] + w[3]) / 2.0
+        tw, th = w[2] - w[0], w[3] - w[1]
+        if tw >= th:   # horizontal text sits just above its dimension line, centred on it
+            cand = [x1 - x0 for x0, x1, y in hz if 0 < y - cy < th * 1.6 and abs((x0 + x1) / 2 - cx) < th]
+        else:          # vertical text sits beside its dimension line
+            cand = [y1 - y0 for y0, y1, x in vt if 0 < abs(x - cx) < tw * 1.6 and abs((y0 + y1) / 2 - cy) < tw]
+        if cand:
+            vals.append(v)
+            lens.append(min(cand) / 72.0 * 25.4)  # paper mm
+    if len(vals) < 12:
+        return None, len(vals)
+    v, mm = np.array(vals, float), np.array(lens, float)
+    keep = np.ones(len(v), bool)
+    k = c = 0.0
+    for _ in range(6):  # robust weighted fit; long dimensions weigh more (less tick overshoot error)
+        wts = np.sqrt(v[keep])
+        A = np.vstack([v[keep], np.ones(keep.sum())]).T * wts[:, None]
+        k, c = np.linalg.lstsq(A, mm[keep] * wts, rcond=None)[0]
+        res = mm - (k * v + c)
+        sig = np.median(np.abs(res[keep])) * 1.4826 + 1e-6
+        keep = np.abs(res) < 3 * sig
+    if k <= 0 or keep.sum() < 12 or keep.sum() < 0.6 * len(v):
+        return None, int(keep.sum())
+    return round(1.0 / k, 2), int(keep.sum())
+
+
 def inspect_pdf(file_bytes: bytes):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     page = doc[0]
@@ -297,8 +347,14 @@ def inspect_pdf(file_bytes: bytes):
         {"layer": k, "count": v, "color": style_colors[k]}
         for k, v in style_counts.most_common(40)
     ]
+    try:
+        det_scale, det_n = detect_dimension_scale(page)
+    except Exception:
+        det_scale, det_n = None, 0
     return {
         "mode": "pdf",
+        "detected_scale": det_scale,
+        "detected_scale_n": det_n,
         "total_paths": len(drawings),
         "page_w_pt": LATEST_PREVIEW["page_w"],
         "page_h_pt": LATEST_PREVIEW["page_h"],
@@ -417,11 +473,60 @@ def double_line_wall_faces(lines, max_wall_thick: float = DOUBLE_LINE_MAX_WALL):
         if best is not None:
             caps.append(LineString([p, nearest_points(best, p)[0]]))
 
-    faces = []
+    thin = []
     for f in polygonize(unary_union(lines + caps)):
         if f.area > 1e-4 and is_real_wall(f, max_wall_thick) and _min_corner_angle(f) >= 20.0:
+            thin.append(f)
+    if len(thin) < 2:
+        return thin
+    # A real wall has rooms / outside on its long sides. Stair treads and stripe patterns are
+    # thin faces stacked against OTHER thin faces along their long sides -> not walls.
+    ttree = STRtree(thin)
+    faces = []
+    for i, f in enumerate(thin):
+        shared = 0.0
+        fb = f.boundary
+        for j in ttree.query(f.buffer(0.002)):
+            if j != i:
+                shared += fb.intersection(thin[j].buffer(0.002)).length
+        if shared / max(fb.length, 1e-9) <= 0.45:
             faces.append(f)
     return faces
+
+
+def _drop_crossing_symbols(lines, max_cross_deg: float = 35.0):
+    """Removes X symbols drawn on wall layers (opening / elevation-feature crosses).
+
+    Two straight lines that cross each other in their interiors at a shallow angle are
+    never wall edges — wall edges meet at ends or at T/L junctions."""
+    from shapely.strtree import STRtree
+
+    two_pt = [i for i, ln in enumerate(lines) if len(ln.coords) == 2 and ln.length > 0.3]
+    if len(two_pt) < 2:
+        return lines
+    sub = [lines[i] for i in two_pt]
+    tree = STRtree(sub)
+    drop = set()
+    for a_i, a in enumerate(sub):
+        (ax0, ay0), (ax1, ay1) = a.coords
+        for b_i in tree.query(a):
+            if b_i <= a_i:
+                continue
+            b = sub[b_i]
+            if not a.crosses(b):
+                continue
+            x = a.intersection(b)
+            if x.geom_type != "Point":
+                continue
+            # interior crossing on both lines (not at/near an endpoint)
+            if min(x.distance(Point(c)) for c in list(a.coords) + list(b.coords)) < 0.05:
+                continue
+            (bx0, by0), (bx1, by1) = b.coords
+            ang = abs(math.degrees(math.atan2(ay1 - ay0, ax1 - ax0) - math.atan2(by1 - by0, bx1 - bx0))) % 180.0
+            ang = min(ang, 180.0 - ang)
+            if ang <= max_cross_deg:
+                drop.update((two_pt[a_i], two_pt[b_i]))
+    return [ln for i, ln in enumerate(lines) if i not in drop]
 
 
 def _drop_opening_symbols(lines, faces_u, tol_deg: float = 1.5):
@@ -521,6 +626,8 @@ def build_3d_scene_from_geometry(
                 elif cluster.area >= 0.05:
                     wall_polys.append(cluster.simplify(0.05, preserve_topology=True))
 
+        if straight_lines:
+            straight_lines = _drop_crossing_symbols(straight_lines)
         if straight_lines:
             # Double-line walls -> exact solid faces; their edge lines need no thin strip.
             dl_faces = double_line_wall_faces(straight_lines)
@@ -739,6 +846,15 @@ def parse_pdf_to_3d(
     page_h = page.rect.height
 
     scale = custom_m_per_pt if custom_m_per_pt > 0 else PT_TO_METERS * pdf_scale
+    try:
+        det_scale, det_n = detect_dimension_scale(page)
+    except Exception:
+        det_scale, det_n = None, 0
+    used_scale = scale / PT_TO_METERS
+    scale_warning = ""
+    if det_scale and abs(used_scale / det_scale - 1.0) > 0.03:
+        scale_warning = (f"Dimension text ({det_n} dims) says this sheet is 1:{det_scale:g}, "
+                         f"but 1:{used_scale:.2f} was used — areas are off by {((used_scale / det_scale) ** 2 - 1) * 100:+.0f}%.")
     wall_styles = {s.strip() for s in selected_walls.split("||") if s.strip()}
     sunk05_styles = {s.strip() for s in selected_sunk_05.split("||") if s.strip()}
     sunk15_styles = {s.strip() for s in selected_sunk_15.split("||") if s.strip()}
@@ -866,7 +982,7 @@ def parse_pdf_to_3d(
         if is_fill:
             flush_chain()
 
-    return build_3d_scene_from_geometry(
+    result = build_3d_scene_from_geometry(
         rcc_polygons,
         masonry_lines,
         toilet_floors,
@@ -885,6 +1001,9 @@ def parse_pdf_to_3d(
         void_markers=extract_void_markers_pdf(page, scale, page_w, page_h),
         flats_per_floor=flats_per_floor,
     )
+    result[1]["detected_scale_1_to"] = det_scale
+    result[1]["scale_warning"] = scale_warning
+    return result
 
 
 def parse_dxf_to_3d(
@@ -2037,9 +2156,12 @@ def index():
     if (data.info.mode === 'pdf') {
       pageW_pt = data.info.page_w_pt; pageH_pt = data.info.page_h_pt;
       pts = []; customMPerPt = 0.0;
-      if (pageW_pt > 1800) {
+      if (data.info.detected_scale) {
+        document.getElementById('pdfScale').value = data.info.detected_scale;
+        document.getElementById('calStatus').innerHTML = `<span style="color:#4ade80;">Scale read from ${data.info.detected_scale_n} dimension strings: <b>1:${data.info.detected_scale}</b> (title block may say otherwise — sheets plotted "fit to page" are common). Calibrate in 2D Tab to override.</span>`;
+      } else if (pageW_pt > 1800) {
         document.getElementById('pdfScale').value = '100';
-        document.getElementById('calStatus').innerHTML = '<span style="color:#4ade80;">A0 Full-Floor Sheet detected — set to 1:100 (or calibrate in 2D Tab).</span>';
+        document.getElementById('calStatus').innerHTML = '<span style="color:#fbbf24;">Could not read scale from dimensions — assumed 1:100. Verify with the 2D calibrator.</span>';
       }
       pdfImg.onload = () => { showTab('2d'); drawCanvas(); };
       pdfImg.src = '/preview.png?t=' + Date.now();
@@ -2147,6 +2269,7 @@ def index():
       Plan Size: <b>${a.width_m} m × ${a.depth_m} m × ${a.height_m} m</b><br/>
       Rooms Labeled: <b>${a.rooms_labeled}</b> | Scale: <b>1:${a.effective_scale_1_to}</b><br/>
       ${bs ? `Net Floor: <b>${bs.net_carpet_sqm} m²</b> (${bs.net_carpet_sqft} sq.ft)` : ''}
+      ${a.scale_warning ? `<br/><span style="color:#f87171;font-weight:600;">⚠ ${a.scale_warning}</span>` : ''}
     `;
     document.getElementById('dlBtn').style.display = 'block';
     document.getElementById('boqDlBtn').style.display = 'block';

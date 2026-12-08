@@ -128,6 +128,50 @@ def _estimate_flats_from_labels(room_labels) -> int:
     return est if est >= 1 else 1
 
 
+def _external_face_length(walls, footprint, ray_len: float = 3.0, step: float = 0.25) -> float:
+    if walls is None or walls.is_empty or footprint is None or footprint.is_empty:
+        return 0.0
+    from shapely.prepared import prep
+    from shapely.strtree import STRtree
+
+    parts = _extract_polys(walls)
+    tree = STRtree(parts)
+    walls_p = prep(walls.buffer(0.003))
+    fp_p = prep(footprint.buffer(0.003))
+    total = 0.0
+    rings = []
+    for p in parts:
+        rings.append(p.exterior)
+        rings.extend(p.interiors)
+    for ring in rings:
+        c = list(ring.coords)
+        for (x0, y0), (x1, y1) in zip(c, c[1:]):
+            seg_len = math.hypot(x1 - x0, y1 - y0)
+            if seg_len < 1e-6:
+                continue
+            ux, uy = (x1 - x0) / seg_len, (y1 - y0) / seg_len
+            nx, ny = -uy, ux
+            n_pieces = max(1, int(math.ceil(seg_len / step)))
+            piece = seg_len / n_pieces
+            for k in range(n_pieces):
+                t = (k + 0.5) * piece
+                mx, my = x0 + ux * t, y0 + uy * t
+                # normal pointing away from the wall material
+                if walls_p.contains(Point(mx + nx * 0.01, my + ny * 0.01)):
+                    nx_, ny_ = -nx, -ny
+                else:
+                    nx_, ny_ = nx, ny
+                sx, sy = mx + nx_ * 0.01, my + ny_ * 0.01
+                ex, ey = mx + nx_ * ray_len, my + ny_ * ray_len
+                if fp_p.contains(Point(ex, ey)):
+                    continue  # ray ends inside the building -> internal face
+                ray = LineString([(sx, sy), (ex, ey)])
+                hit = any(parts[j].intersects(ray) for j in tree.query(ray))
+                if not hit:
+                    total += piece
+    return total
+
+
 def compute_industrial_boq(
     walls_union,
     solid_footprint,
@@ -232,11 +276,10 @@ def compute_industrial_boq(
 
     # 3. External vs. Internal Wall Faces
     total_wall_face_m = walls_in_slab.length
-    # External face = wall edges lying ON the slab's outer perimeter (small tolerance only).
-    # A wide band would also catch the inner face of external walls and bill it as façade.
-    outer_rings = unary_union([LineString(p.exterior.coords) for p in _extract_polys(solid_footprint)])
-    ext_boundary_band = outer_rings.buffer(0.03)
-    ext_wall_face_m = walls_in_slab.boundary.intersection(ext_boundary_band).length
+    # External face = wall faces that look OUT of the building: a short ray cast straight off
+    # the face (away from the wall) leaves the slab before hitting another wall. This counts
+    # walls set back behind balconies / recesses, and never the inner face of an outer wall.
+    ext_wall_face_m = _external_face_length(walls_in_slab, solid_footprint)
     int_wall_face_m = max(0.0, total_wall_face_m - ext_wall_face_m)
 
     # 4. Wet Area Dado, Waterproofing & Skirting

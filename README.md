@@ -20,6 +20,9 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 ## Drawing conventions the geometry engine understands
 - **Walls** as filled polygons, closed polylines, **or double lines** (two parallel edges up to 400 mm apart; open door/window jambs are closed automatically).
 - **Slab cut-outs** are removed only where the drawing labels them `DUCT`, `SHAFT`, `OTS`, `CUT OUT` or `VOID`. Unlabelled rooms always stay in the slab.
+- **Scale** is read from the drawing's own dimension strings on Inspect (sheets plotted "fit to page" often say 1:100 but aren't). A red warning appears if the scale used disagrees by more than 3%.
+- **Wall structure** is read from the legend: if every wall type is "NON STRUCTURAL" (and nothing mentions RCC / shear walls / columns), all walls are billed as AAC and RCC walls are excluded (take them from the structural drawings). Override in the sidebar, with an editable RCC thickness.
+- **Openings drawn as gaps** (normal CAD practice) are detected from the façade; the % opening deductions are then not applied a second time, and the lintel strip above façade openings is added back.
 - **Flats / floor** is auto-detected from Kitchen/Living labels (falls back to 1), or set it in the sidebar.
 
 ## Tests

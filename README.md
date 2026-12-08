@@ -30,6 +30,10 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 - **Wall clean-up**: near-rectangular wall pieces become exact rectangles, jagged edges are straightened, and revision clouds / symbol line work thinner than 6 cm are removed — smoother 3D walls and true wall-face lengths.
 - **Flats / floor** is auto-detected from Kitchen/Living labels (falls back to 1), or set it in the sidebar.
 
+## 3D viewer
+- **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
+- **Walkthrough**: click **Walkthrough** (studio and the shared client HTML). W A S D / arrow keys move, mouse looks, Shift runs, Esc exits. Eye height 1.6 m; walls block you (window sills too), doors don't. Needs a desktop browser with a mouse.
+
 ## Tests
 ```cmd
 pip install pytest

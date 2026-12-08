@@ -29,6 +29,101 @@ except ImportError:
 
 app = FastAPI(title="Arch3D Exact Studio v2.1 + BOQ")
 
+WALK_JS = r"""
+// ---------------- First-person walkthrough (shared by studio + client page) ----------------
+function createWalkthrough(o) {
+  const { THREE, PointerLockControls, camera, renderer, orbit } = o;
+  const plc = new PointerLockControls(camera, renderer.domElement);
+  const keys = {};
+  const EYE = 1.6, SPEED = 1.6, RUN = 3.6, RADIUS = 0.28;
+  const ray = new THREE.Raycaster();
+  let active = false, saved = null, walls = [], labelsWereVisible = true;
+
+  const hud = document.createElement('div');
+  hud.style.cssText = 'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.88);color:#fff;padding:8px 14px;border-radius:8px;font:13px "Segoe UI",sans-serif;z-index:40;display:none;pointer-events:none;white-space:nowrap';
+  hud.innerHTML = '<b>Walkthrough</b> &nbsp;W A S D / arrows: move &middot; mouse: look &middot; Shift: run &middot; Esc: exit';
+  const dot = document.createElement('div');
+  dot.style.cssText = 'position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%;background:rgba(255,255,255,.85);box-shadow:0 0 2px #000;z-index:40;display:none;pointer-events:none';
+  document.body.appendChild(hud); document.body.appendChild(dot);
+
+  window.addEventListener('keydown', (e) => { keys[e.code] = true; });
+  window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+  function collectWalls() {
+    walls = [];
+    const m = o.getModel(); if (!m) return;
+    m.updateMatrixWorld(true);
+    m.traverse((c) => {
+      if (!c.isMesh) return;
+      const tag = (c.name + ' ' + (c.parent ? c.parent.name : '')).toLowerCase();
+      if (tag.includes('walls_plaster')) walls.push(c);   // doors & glass are walk-through
+    });
+  }
+  function insideWall(x, z) {
+    ray.set(new THREE.Vector3(x, 20, z), new THREE.Vector3(0, -1, 0)); ray.far = 40;
+    return ray.intersectObjects(walls, false).some((h) => h.point.y > 1.0);
+  }
+  function startPoint() {
+    const L = o.getLabels() || [];
+    for (const k of ['LIVING', 'LOBBY', 'DINING', 'BEDROOM', 'KITCHEN', 'HALL']) {
+      for (const l of L) {
+        if (String(l.name || '').toUpperCase().includes(k) && !insideWall(l.x, -l.y)) return new THREE.Vector3(l.x, EYE, -l.y);
+      }
+    }
+    return new THREE.Vector3(0, EYE, 0);
+  }
+  function blocked(px, pz, dx, dz, dist) {
+    const d = new THREE.Vector3(dx, 0, dz).normalize();
+    for (const h of [0.45, 1.3]) {               // knee + chest: window sills stop you, lintels don't
+      ray.set(new THREE.Vector3(px, h, pz), d); ray.far = dist + RADIUS;
+      if (ray.intersectObjects(walls, false).length) return true;
+    }
+    return false;
+  }
+
+  plc.addEventListener('lock', () => {
+    active = true; hud.style.display = 'block'; dot.style.display = 'block';
+    if (o.labelGroup) { labelsWereVisible = o.labelGroup.visible; o.labelGroup.visible = false; }
+  });
+  plc.addEventListener('unlock', () => {
+    active = false; hud.style.display = 'none'; dot.style.display = 'none';
+    if (o.labelGroup) o.labelGroup.visible = labelsWereVisible;
+    if (saved) { camera.position.copy(saved.pos); camera.fov = saved.fov; camera.updateProjectionMatrix(); orbit.target.copy(saved.target); }
+    orbit.enabled = true; orbit.update();
+    if (o.onExit) o.onExit();
+  });
+
+  function start() {
+    if (!o.getModel()) { alert('Render a 3D model first.'); return; }
+    if (!('pointerLockElement' in document)) { alert('Walkthrough needs a desktop browser with a mouse.'); return; }
+    collectWalls();
+    saved = { pos: camera.position.clone(), target: orbit.target.clone(), fov: camera.fov };
+    const p = startPoint();
+    camera.position.copy(p); camera.fov = 70; camera.updateProjectionMatrix();
+    camera.lookAt(p.x + 1, EYE, p.z);
+    orbit.enabled = false;
+    plc.lock();
+  }
+
+  function update(dt) {
+    if (!active) return;
+    const f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+    const r = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+    if (f || r) {
+      const fwd = new THREE.Vector3(); camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+      const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+      const mv = fwd.multiplyScalar(f).add(right.multiplyScalar(r)).normalize()
+                  .multiplyScalar(((keys.ShiftLeft || keys.ShiftRight) ? RUN : SPEED) * dt);
+      const P = camera.position;
+      if (Math.abs(mv.x) > 1e-6 && !blocked(P.x, P.z, Math.sign(mv.x), 0, Math.abs(mv.x))) P.x += mv.x;   // slide along walls
+      if (Math.abs(mv.z) > 1e-6 && !blocked(P.x, P.z, 0, Math.sign(mv.z), Math.abs(mv.z))) P.z += mv.z;
+    }
+    camera.position.y = EYE;
+  }
+  return { start, update, active: () => active };
+}
+"""
+
 LATEST_GLB = {"bytes": None, "labels": [], "audit": {}, "boq": None}
 LATEST_PREVIEW = {"png": None, "page_w": 0.0, "page_h": 0.0}
 PT_TO_METERS = 0.0254 / 72.0  # Exact: 1 PDF point = 1/72 inch
@@ -357,7 +452,7 @@ def parse_openings(words, plan_xmax=None):
         for m in OPENING_ROW.finditer(line):
             code, wmm, hmm = m.group(1), int(m.group(2)), int(m.group(3))
             if 300 <= wmm <= 6000 and 300 <= hmm <= 3500:
-                sched[code] = {"w": wmm / 1000.0, "h": hmm / 1000.0, "count": 0}
+                sched[code] = {"w": wmm / 1000.0, "h": hmm / 1000.0, "count": 0, "tags": []}
                 for w in line_words:
                     if w[4].upper() == code:
                         sched_boxes.append((w[0], w[1]))
@@ -367,6 +462,7 @@ def parse_openings(words, plan_xmax=None):
         t = w[4].upper().strip()
         if t in sched and (w[0], w[1]) not in sched_boxes and (plan_xmax is None or w[0] <= plan_xmax):
             sched[t]["count"] += 1
+            sched[t]["tags"].append(((w[0] + w[2]) / 2.0, (w[1] + w[3]) / 2.0))   # word coords, y down
     for code, o in sched.items():
         if code.startswith("LD"):
             o["kind"] = "lift"              # lift doors: by lift manufacturer
@@ -764,6 +860,198 @@ def regularize_walls(walls_union):
     return merged
 
 
+def find_wall_gaps(walls_union, min_w: float = 0.45, max_w: float = 3.2, max_thick: float = 0.45):
+    """Wall openings = pairs of wall-end faces (jambs) that face each other across a gap.
+
+    Each jamb is a short edge (<= max_thick) of a wall solid. Two jambs form an opening when they
+    are parallel, face each other, line up (lateral offset < 8 cm) and the gap between is clear.
+    Returns [{"c": (x, y), "u": (ux, uy) along the wall, "w": width, "t": wall thickness, "poly": rect}]."""
+    from shapely.prepared import prep
+
+    jambs = []
+    for p in extract_polys(walls_union):
+        pp = prep(p)
+        for ring in [p.exterior] + list(p.interiors):
+            c = list(ring.coords)
+            for (x0, y0), (x1, y1) in zip(c, c[1:]):
+                L = math.hypot(x1 - x0, y1 - y0)
+                if not 0.05 <= L <= max_thick:
+                    continue
+                ex, ey = (x1 - x0) / L, (y1 - y0) / L
+                mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                nx, ny = -ey, ex
+                if pp.contains(Point(mx + nx * 0.01, my + ny * 0.01)):
+                    nx, ny = -nx, -ny                  # normal points out of the wall, into the gap
+                jambs.append((mx, my, nx, ny, ex, ey, L))
+    from shapely.strtree import STRtree
+
+    parts = extract_polys(walls_union)
+    tree = STRtree(parts)
+    walls_p = prep(walls_union.buffer(-0.005))
+
+    def hit_dist(ox, oy, nx, ny):
+        ray = LineString([(ox + nx * 0.004, oy + ny * 0.004), (ox + nx * max_w, oy + ny * max_w)])
+        best = None
+        for k in tree.query(ray):
+            x = parts[k].intersection(ray)
+            if x.is_empty:
+                continue
+            d = Point(ox, oy).distance(x)
+            best = d if best is None or d < best else best
+        return best
+
+    # Wall directions that matter in this plan (angle mod 180, length-weighted, >= 3% of edges).
+    hist = {}
+    tot = 0.0
+    for p in parts:
+        c = list(p.exterior.coords)
+        for (x0, y0), (x1, y1) in zip(c, c[1:]):
+            Lg = math.hypot(x1 - x0, y1 - y0)
+            if Lg > 0.2:
+                a = int(round(math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180.0)) % 180
+                hist[a] = hist.get(a, 0.0) + Lg
+                tot += Lg
+    wall_dirs = [a for a, v in hist.items() if tot > 0 and v >= 0.03 * tot]
+
+    def along_walls(ux, uy):
+        a = math.degrees(math.atan2(uy, ux)) % 180.0
+        return not wall_dirs or any(min(abs(a - d), 180 - abs(a - d)) <= 2.0 for d in wall_dirs)
+
+    gaps = []
+    seen = []
+    for mx, my, nx, ny, ex, ey, L in jambs:
+        if not along_walls(nx, ny):
+            continue                                   # stray odd-angled bit, not a wall end
+        # three parallel sight lines across the gap from this wall end; an opening is where all
+        # three hit a wall at the same distance (works against a corner wall face too)
+        ds = [hit_dist(mx + ex * s_ * L, my + ey * s_ * L, nx, ny) for s_ in (-0.35, 0.0, 0.35)]
+        if any(d is None for d in ds):
+            continue
+        w = sorted(ds)[1]
+        if not min_w <= w <= max_w or max(ds) - min(ds) > 0.06:
+            continue
+        cx, cy = mx + nx * w / 2.0, my + ny * w / 2.0
+        if any(math.hypot(cx - sx, cy - sy) < 0.25 for sx, sy in seen):
+            continue                                   # same opening seen from its other jamb
+        ux, uy = nx, ny
+        vx, vy = -uy, ux
+        hw, ht = w / 2.0, L / 2.0
+        rect = Polygon([(cx - ux * hw - vx * ht, cy - uy * hw - vy * ht), (cx + ux * hw - vx * ht, cy + uy * hw - vy * ht),
+                        (cx + ux * hw + vx * ht, cy + uy * hw + vy * ht), (cx - ux * hw + vx * ht, cy - uy * hw + vy * ht)])
+        if walls_p.intersects(rect.buffer(-0.02)):
+            continue
+        seen.append((cx, cy))
+        gaps.append({"c": (cx, cy), "u": (ux, uy), "w": w, "t": L, "poly": rect})
+    return gaps
+
+
+def place_openings_3d(walls_union, openings, wall_height: float, footprint=None):
+    """Matches every schedule tag (D, W4, SD2 ...) to the nearest wall opening of the right width
+    and builds its 3D parts. Returns dict of mesh lists + placement counts."""
+    out = {"walls": [], "frames": [], "glass": [], "doors": [], "placed": 0, "tagged": 0}
+    if not openings:
+        return out
+    gaps = find_wall_gaps(walls_union)
+    # Windows / sliders must look OUT: a 3 m sight line square to the opening, on at least one
+    # side, leaves the slab (façade, service slab, shaft) without hitting a wall.
+    if footprint is not None and not footprint.is_empty:
+        from shapely.prepared import prep
+        fp_p, w_p = prep(footprint.buffer(0.01)), prep(walls_union.buffer(-0.005))
+        for g in gaps:
+            (cx, cy), (ux, uy), t = g["c"], g["u"], g["t"]
+            vx, vy = -uy, ux
+            ext = False
+            for sgn in (1, -1):
+                sx, sy = cx + sgn * vx * (t / 2 + 0.02), cy + sgn * vy * (t / 2 + 0.02)
+                ex_, ey_ = cx + sgn * vx * 3.0, cy + sgn * vy * 3.0
+                ray = LineString([(sx, sy), (ex_, ey_)])
+                if not w_p.intersects(ray) and not fp_p.contains(ray):
+                    ext = True
+            g["external"] = ext
+            # a doorway needs open floor on BOTH sides (0.6 m clear, inside the slab)
+            clear = True
+            for sgn in (1, -1):
+                sx, sy = cx + sgn * vx * (t / 2 + 0.02), cy + sgn * vy * (t / 2 + 0.02)
+                ray = LineString([(sx, sy), (cx + sgn * vx * (t / 2 + 0.6), cy + sgn * vy * (t / 2 + 0.6))])
+                if w_p.intersects(ray):
+                    clear = False
+            g["door_ok"] = clear
+    taken = set()
+    WALL, FRAME, GLASS, WOOD = [242, 238, 230, 255], [45, 55, 68, 255], [14, 165, 233, 120], [139, 90, 43, 255]
+    jobs = []
+    for code, o in openings.items():
+        if o.get("kind") == "lift":
+            continue
+        for tx, ty in o.get("tags_m", []):
+            jobs.append((o, tx, ty))
+    out["unplaced"] = []
+    out["tagged"] = len(jobs)
+    # match tags to gaps: nearest gap of compatible width, closest pairs first
+    pairs = []
+    for k, (o, tx, ty) in enumerate(jobs):
+        for g_i, g in enumerate(gaps):
+            # schedule sizes are frame sizes; the opening drawn in the wall is often larger
+            # (fins, jambs, frame allowances) -> generous upward, tighter downward
+            slack = 0.35 if o["kind"] in ("door", "fire") else 0.7
+            if o["kind"] in ("window", "slider") and g.get("external") is False:
+                continue
+            if o["kind"] in ("door", "fire") and g.get("door_ok") is False:
+                continue
+            if not (0.75 * o["w"] <= g["w"] <= o["w"] + slack) or g["t"] < 0.04:
+                continue
+            d = math.hypot(g["c"][0] - tx, g["c"][1] - ty)
+            if d <= 4.0:
+                # nearest opening whose size fits: every 10 cm of width mismatch costs 15 cm
+                pairs.append((d + 1.5 * abs(g["w"] - o["w"]), k, g_i))
+    done = set()
+    for d, k, g_i in sorted(pairs):
+        if k in done or g_i in taken:
+            continue
+        done.add(k)
+        taken.add(g_i)
+        o, g = jobs[k][0], gaps[g_i]
+        out["placed"] += 1
+        out.setdefault("matches", []).append((o["kind"], (jobs[k][1], jobs[k][2]), g["poly"]))
+        (cx, cy), (ux, uy), w, t = g["c"], g["u"], g["w"], g["t"]
+        vx, vy = -uy, ux
+        rect = g["poly"]
+        kind = o["kind"]
+        if kind in ("door", "fire"):
+            head = min(o["h"], wall_height - 0.05)
+            out["walls"] += extrude_list([rect], head, wall_height, WALL)               # lintel / wall above door
+            # open leaf at 90°, hinged on one jamb, swung to the +v side
+            hx, hy = cx - ux * w / 2.0, cy - uy * w / 2.0
+            lw = w * 0.95
+            leaf = Polygon([(hx, hy), (hx + ux * 0.045, hy + uy * 0.045),
+                            (hx + ux * 0.045 + vx * lw, hy + uy * 0.045 + vy * lw), (hx + vx * lw, hy + vy * lw)])
+            out["doors"] += extrude_list([leaf], 0.0, min(head, 2.4), WOOD)
+            if kind == "fire":
+                out["frames"] += extrude_list([rect.difference(rect.buffer(-0.035, join_style=2))], 0.0, head, FRAME)
+        else:
+            head = min(max(o["h"], 2.1), wall_height - 0.05) if kind == "slider" or o["h"] >= 2.0 else 2.1
+            sill = max(0.0, head - o["h"])
+            if sill > 0.01:
+                out["walls"] += extrude_list([rect], 0.0, sill, WALL)                  # wall below the sill
+            out["walls"] += extrude_list([rect], head, wall_height, WALL)              # lintel above
+            def strip(c_u, half_u, half_v):
+                """rectangle centred at offset c_u along the wall, half sizes along u / v"""
+                px, py = cx + ux * c_u, cy + uy * c_u
+                return Polygon([(px - ux * half_u - vx * half_v, py - uy * half_u - vy * half_v),
+                                (px + ux * half_u - vx * half_v, py + uy * half_u - vy * half_v),
+                                (px + ux * half_u + vx * half_v, py + uy * half_u + vy * half_v),
+                                (px - ux * half_u + vx * half_v, py - uy * half_u + vy * half_v)])
+            fw = 0.04                                                                  # frame section
+            out["frames"] += extrude_list([strip(-w / 2 + fw / 2, fw / 2, 0.03), strip(w / 2 - fw / 2, fw / 2, 0.03)], sill, head, FRAME)   # jambs
+            out["frames"] += extrude_list([strip(0.0, w / 2, 0.03)], sill, sill + fw, FRAME)        # bottom rail
+            out["frames"] += extrude_list([strip(0.0, w / 2, 0.03)], head - fw, head, FRAME)        # top rail
+            out["glass"] += extrude_list([strip(0.0, w / 2 - fw, 0.01)], sill + fw, head - fw, GLASS)
+            n_mull = int(w // 1.2)                                                    # mullions every ~1.2 m
+            for m in range(1, n_mull + 1):
+                out["frames"] += extrude_list([strip(-w / 2 + w * m / (n_mull + 1), 0.02, 0.03)], sill + fw, head - fw, FRAME)
+    out["unplaced"] = [(jobs[k][0]["kind"], (jobs[k][1], jobs[k][2])) for k in range(len(jobs)) if k not in done]
+    return out
+
+
 def build_3d_scene_from_geometry(
     rcc_polygons,
     masonry_lines,
@@ -920,6 +1208,9 @@ def build_3d_scene_from_geometry(
             frame_meshes.extend(extrude_list([mullion], z0, z1, [45, 55, 68, 255]))
 
     door_meshes = extrude_list(door_polys, 0.0, 2.10, [139, 90, 43, 255])
+    if openings:
+        # schedule-placed openings (below) replace the layer-guessed window / door meshes
+        sill_meshes, header_meshes = [], []
     combined_walls = trimesh.util.concatenate(wall_meshes + sill_meshes + header_meshes)
     bounds = combined_walls.bounds
     min_x, min_y, _ = bounds[0]
@@ -1003,6 +1294,15 @@ def build_3d_scene_from_geometry(
     if void_cuts:
         solid_footprint = solid_footprint.difference(unary_union(void_cuts))
 
+    # Doors & windows from the Schedule of Openings, placed in their wall gaps.
+    op3d = {"placed": 0, "tagged": 0}
+    if openings:
+        try:
+            op3d = place_openings_3d(walls_union, openings, wall_height, solid_footprint)
+            header_meshes = op3d["walls"]
+        except Exception:
+            op3d = {"placed": 0, "tagged": 0}
+
     # Compute BOQ from exact verified Shapely polygons
     boq_report = compute_industrial_boq(
         walls_union=walls_union,
@@ -1046,6 +1346,8 @@ def build_3d_scene_from_geometry(
         comb.apply_translation([-cx, -cy, 0.0])
         scene.add_geometry(comb, node_name=name)
 
+    if openings:
+        frame_meshes, glass_meshes, door_meshes = op3d.get("frames", []), op3d.get("glass", []), op3d.get("doors", [])
     add_group(wall_meshes + sill_meshes + header_meshes, "Walls_Plaster")
     add_group(frame_meshes, "Window_Frames")
     add_group(glass_meshes, "Window_Glass")
@@ -1066,6 +1368,8 @@ def build_3d_scene_from_geometry(
         "openings_as_gaps": boq_report["summary"].get("openings_as_gaps", False),
         "recess_removed_sqm": round(recess_area, 2),
         "rcc_marked_walls": len(rcc_marked),
+        "openings_placed_3d": op3d.get("placed", 0),
+        "openings_tagged": op3d.get("tagged", 0),
         "void_cut_sqm": round(unary_union(void_cuts).area, 2) if void_cuts else 0.0,
         "openings_from_schedule": {c: o["count"] for c, o in (openings or {}).items()},
     }
@@ -1244,6 +1548,8 @@ def parse_pdf_to_3d(
     _vm = extract_void_markers_pdf(page, scale, page_w, page_h)
     try:
         openings = parse_openings(page.get_text("words"), plan_xmax=page_w * 0.87 if page_w > 1200 else None)
+        for o in openings.values():
+            o["tags_m"] = [(x * scale, (page_h - y) * scale) for x, y in o.get("tags", [])]
     except Exception:
         openings = {}
     result = build_3d_scene_from_geometry(
@@ -1282,7 +1588,10 @@ def _dxf_openings(dxf_words):
     if not dxf_words:
         return {}
     # split multi-token texts ('D - 1200 x 2425') into one row entry, keep tags as single words
-    return parse_openings([(w[0] * 100, w[1] * 100, w[2] * 100, w[3] * 100, w[4]) for w in dxf_words])
+    ops = parse_openings([(w[0] * 100, w[1] * 100, w[2] * 100, w[3] * 100, w[4]) for w in dxf_words])
+    for o in ops.values():
+        o["tags_m"] = [(x / 100.0, -y / 100.0) for x, y in o.get("tags", [])]
+    return ops
 
 
 def parse_dxf_to_3d(
@@ -1618,12 +1927,14 @@ def export_client_html(wall_color: str = "#f5f1e8", floor_style: str = "oak"):
   <button id="topBtn">Top View</button>
   <button id="isoBtn">3D Iso</button>
   <button id="skyBtn">Sky: Daylight</button>
+  <button id="walkBtn" style="background:#16a34a;">Walkthrough</button>
 </div>
 <script type="module">
   import * as THREE from 'three';
   import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
   import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
-
+  import {{ PointerLockControls }} from 'three/addons/controls/PointerLockControls.js';
+{WALK_JS}
   const GLB_B64 = "{glb_b64}";
   const ROOM_LABELS = {labels_json};
   const WALL_COLOR = "{safe_wall}";
@@ -1717,6 +2028,7 @@ def export_client_html(wall_color: str = "#f5f1e8", floor_style: str = "oak"):
   for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
 
   let modelSpan = 25;
+  let shareModel = null;
   new GLTFLoader().parse(bytes.buffer, '', (gltf) => {{
     const m = gltf.scene; m.rotation.x = -Math.PI / 2;
     m.traverse((c) => {{
@@ -1753,6 +2065,7 @@ def export_client_html(wall_color: str = "#f5f1e8", floor_style: str = "oak"):
       }}
     }});
     scene.add(m);
+    shareModel = m;
     const box3 = new THREE.Box3().setFromObject(m);
     const size = box3.getSize(new THREE.Vector3());
     modelSpan = Math.max(size.x, size.z, 15);
@@ -1766,7 +2079,17 @@ def export_client_html(wall_color: str = "#f5f1e8", floor_style: str = "oak"):
   document.getElementById('isoBtn').onclick = () => {{ camera.position.set(modelSpan * 0.7, modelSpan * 0.85, modelSpan * 0.75); controls.target.set(0, 0, 0); }};
   document.getElementById('skyBtn').onclick = (e) => {{ day = !day; scene.background = new THREE.Color(day ? 0xf1f5f9 : 0x0f172a); ground.material.color.setHex(day ? 0xe2e8f0 : 0x1e293b); e.target.innerText = day ? 'Sky: Daylight' : 'Sky: Night'; }};
   window.addEventListener('resize', () => {{ camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); }});
-  (function anim() {{ requestAnimationFrame(anim); controls.update(); renderer.render(scene, camera); }})();
+  const walk = createWalkthrough({{ THREE, PointerLockControls, camera, renderer, orbit: controls, labelGroup,
+    getModel: () => shareModel, getLabels: () => ROOM_LABELS }});
+  window.__arch3d = {{ scene, camera, controls, walk }};
+  document.getElementById('walkBtn').onclick = () => walk.start();
+  const clock = new THREE.Clock();
+  (function anim() {{
+    requestAnimationFrame(anim);
+    const dt = Math.min(clock.getDelta(), 0.1);
+    if (walk.active()) walk.update(dt); else controls.update();
+    renderer.render(scene, camera);
+  }})();
 </script>
 </body>
 </html>"""
@@ -1780,7 +2103,10 @@ def export_client_html(wall_color: str = "#f5f1e8", floor_style: str = "oak"):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return """<!DOCTYPE html>
+    return _INDEX_HTML.replace("/*WALK_JS*/", WALK_JS)
+
+
+_INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
@@ -1962,6 +2288,7 @@ def index():
         <button id="themeBtn">Sky: Daylight</button>
         <button id="topBtn">Top View</button>
         <button id="isoBtn">3D Iso</button>
+        <button id="walkBtn" style="background:#16a34a;">Walkthrough</button>
       </div>
     </div>
     <div id="view2d">
@@ -1988,7 +2315,8 @@ def index():
   import * as THREE from 'three';
   import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
   import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-
+  import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+/*WALK_JS*/
   const tab2d = document.getElementById('tab2d');
   const tab3d = document.getElementById('tab3d');
   const tabBoq = document.getElementById('tabBoq');
@@ -2405,7 +2733,18 @@ def index():
   }
   resize3D();
   window.addEventListener('resize', resize3D);
-  function animate() { requestAnimationFrame(animate); controls.update(); renderer.render(scene, camera); }
+  let roomLabels = [];
+  const walk = createWalkthrough({ THREE, PointerLockControls, camera, renderer, orbit: controls, labelGroup,
+    getModel: () => currentModel, getLabels: () => roomLabels });
+  document.getElementById('walkBtn').onclick = () => { showTab('3d'); walk.start(); };
+  window.__arch3d = { scene, camera, controls, walk };
+  const clock = new THREE.Clock();
+  function animate() {
+    requestAnimationFrame(animate);
+    const dt = Math.min(clock.getDelta(), 0.1);
+    if (walk.active()) walk.update(dt); else controls.update();
+    renderer.render(scene, camera);
+  }
   animate();
 
   function defaultRole(layerStr, allLayers) {
@@ -2587,6 +2926,7 @@ def index():
       ${(a.recess_removed_sqm || a.void_cut_sqm) ? `<br/><span style="color:#93c5fd;">Slab: −${a.recess_removed_sqm || 0} m² open façade recesses, −${a.void_cut_sqm || 0} m² shafts/ducts.</span>` : ''}
       ${a.rcc_marked_walls ? `<br/><span style="color:#93c5fd;">${a.rcc_marked_walls} X-marked shear / lift-core walls billed as RCC.</span>` : ''}
       ${a.openings_from_schedule && Object.keys(a.openings_from_schedule).length ? `<br/><span style="color:#93c5fd;">Openings from schedule: ${Object.entries(a.openings_from_schedule).map(([k,v]) => k + '×' + v).join(', ')}</span>` : ''}
+      ${a.openings_tagged ? `<br/><span style="color:#93c5fd;">3D: ${a.openings_placed_3d} of ${a.openings_tagged} tagged doors/windows placed in their wall openings. Click <b>Walkthrough</b> to walk inside.</span>` : ''}
       ${a.openings_as_gaps ? `<br/><span style="color:#93c5fd;">Openings are drawn as gaps in the walls — opening % deductions not applied again (window allowance uses the gross façade).</span>` : ''}
       ${a.scale_warning ? `<br/><span style="color:#f87171;font-weight:600;">⚠ ${a.scale_warning}</span>` : ''}
     `;
@@ -2605,6 +2945,7 @@ def index():
     showTab('3d');
     clearMeasure();
 
+    roomLabels = data.room_labels || [];
     while (labelGroup.children.length) labelGroup.remove(labelGroup.children[0]);
     (data.room_labels || []).forEach(lbl => {
       const sp = makeRoomSprite(lbl.name, lbl.dim);

@@ -7,7 +7,7 @@ import pymupdf
 import trimesh
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from shapely.geometry import Polygon, LineString
+from shapely.geometry import Polygon, LineString, box
 from shapely.ops import unary_union
 
 app = FastAPI(title="Arch3D Exact Studio v1.9")
@@ -93,7 +93,7 @@ def extract_room_labels(page, scale: float, page_h: float, cx: float, cy: float)
             if m:
                 d1, d2 = float(m.group(1)), float(m.group(2))
                 if min(d1, d2) >= 0.60 and max(d1, d2) <= 25.0:
-                    dims.append({"text": f"{d1:.2f} × {d2:.2f} m", "x": mx, "y": my, "used": False})
+                    dims.append({"text": f"{m.group(1)} × {m.group(2)} m", "x": mx, "y": my, "used": False})
                     rem = DIM_REGEX.sub("", upper).strip(" -:")
                     for kw in ROOM_KEYWORDS:
                         if kw in rem:
@@ -132,8 +132,8 @@ def extract_room_labels(page, scale: float, page_h: float, cx: float, cy: float)
         labels.append({
             "name": n["name"],
             "dim": dim_str,
-            "x": round(n["x"] - cx, 4),
-            "y": round(n["y"] - cy, 4),
+            "x": n["x"] - cx,
+            "y": n["y"] - cy,
         })
     return labels
 
@@ -205,28 +205,30 @@ def parse_pdf_to_3d(
 
     scale = custom_m_per_pt if custom_m_per_pt > 0 else PT_TO_METERS * pdf_scale
     wall_styles = {s.strip() for s in selected_walls.split("||") if s.strip()}
-    win_styles = {s.strip() for s in selected_windows.split("||") if s.strip()}
-    door_styles = {s.strip() for s in selected_doors.split("||") if s.strip()}
+    win_styles = set()  # walls-only
+    door_styles = set()  # walls-only
 
     rcc_polygons = []
     masonry_lines = []
     window_lines = []
     door_leaf_lines = []
-    wet_floors = []
+    toilet_floors = []
+    wash_floors = []
     sitout_floors = []
 
     for d in page.get_drawings():
         key, col = pdf_style_key(d)
         is_fill = d.get("fill") is not None
 
-        is_wet_fill = is_fill and col in ("#dbffb3", "#7edfff")
+        is_toilet_fill = is_fill and col == "#dbffb3"
+        is_wash_fill = is_fill and col == "#7edfff"
         is_sitout_fill = is_fill and col in ("#ffe6ff",)
 
         in_wall = key in wall_styles
         in_win = key in win_styles
         in_door = key in door_styles
 
-        if not (in_wall or in_win or in_door or is_wet_fill or is_sitout_fill):
+        if not (in_wall or in_win or in_door or is_toilet_fill or is_wash_fill or is_sitout_fill):
             continue
 
         current_chain = []
@@ -240,8 +242,10 @@ def parse_pdf_to_3d(
                 for p in extract_polys(poly):
                     if p.area < 1e-5:
                         continue
-                    if is_wet_fill and p.area > 0.4:
-                        wet_floors.append(p)
+                    if is_toilet_fill and p.area > 0.4:
+                        toilet_floors.append(p)
+                    elif is_wash_fill and p.area > 0.4:
+                        wash_floors.append(p)
                     elif is_sitout_fill and p.area > 0.4:
                         sitout_floors.append(p)
                     elif in_wall and is_real_wall(p, max_wall_thick):
@@ -278,8 +282,10 @@ def parse_pdf_to_3d(
                 if is_fill:
                     flush_chain()
                     if poly.is_valid and poly.area > 1e-5:
-                        if is_wet_fill and poly.area > 0.4:
-                            wet_floors.append(poly)
+                        if is_toilet_fill and poly.area > 0.4:
+                            toilet_floors.append(poly)
+                        elif is_wash_fill and poly.area > 0.4:
+                            wash_floors.append(poly)
                         elif is_sitout_fill and poly.area > 0.4:
                             sitout_floors.append(poly)
                         elif in_wall and is_real_wall(poly, max_wall_thick):
@@ -298,8 +304,10 @@ def parse_pdf_to_3d(
     wall_polys = list(rcc_polygons)
     if masonry_lines:
         mas_raw = unary_union([ln.buffer(line_thickness / 2.0, cap_style=2, join_style=2) for ln in masonry_lines])
-        if seal_radius > 0 and not mas_raw.is_empty:
-            mas_raw = mas_raw.buffer(seal_radius, join_style=2).buffer(-seal_radius, join_style=2)
+        if not mas_raw.is_empty:
+            r = max(seal_radius, 0.11)
+            mas_raw = mas_raw.buffer(r, join_style=2).buffer(-r, join_style=2)
+            mas_raw = mas_raw.simplify(0.055, preserve_topology=True)
             if not mas_raw.is_valid:
                 mas_raw = mas_raw.buffer(0)
         wall_polys.extend(extract_polys(mas_raw))
@@ -310,6 +318,15 @@ def parse_pdf_to_3d(
     walls_union = unary_union(wall_polys)
     if not walls_union.is_valid:
         walls_union = walls_union.buffer(0)
+    clean_walls = []
+    for p in extract_polys(walls_union):
+        holes = [r for r in p.interiors if Polygon(r).area >= 0.05]
+        cp = Polygon(p.exterior, holes).simplify(0.02, preserve_topology=True)
+        if not cp.is_valid:
+            cp = cp.buffer(0)
+        clean_walls.extend(extract_polys(cp))
+    if clean_walls:
+        walls_union = unary_union(clean_walls)
 
     # Window & slider assemblies (sill, header, frame, glass — placed cleanly without breaking walls)
     win_sills = []
@@ -378,14 +395,20 @@ def parse_pdf_to_3d(
 
     room_labels = extract_room_labels(page, scale, page_h, cx, cy)
 
-    # Exact bounding-box floor slab matching your plan footprint
-    slab = trimesh.creation.box(extents=[width_m, depth_m, 0.08])
-    slab.apply_translation([0.0, 0.0, -0.04])
-    slab.visual.face_colors = [214, 192, 162, 255]
-    main_floor_meshes = [slab]
+    # Crisp orthogonal main floor slab with recessed sunk zones cut out cleanly
+    sunk_all = toilet_floors + wash_floors + sitout_floors
+    solid_footprint = box(min_x, min_y, max_x, max_y)
+    if sunk_all:
+        main_floor_geom = solid_footprint.difference(unary_union(sunk_all))
+    else:
+        main_floor_geom = solid_footprint
 
-    wet_floor_meshes = extrude_list(wet_floors, 0.0, 0.01, [218, 226, 232, 255])
-    sitout_floor_meshes = extrude_list(sitout_floors, 0.0, 0.01, [190, 185, 178, 255])
+    # Extrude main floor (-0.25m to 0.00m) and physically recessed sunk slabs
+    main_floor_meshes = extrude_list(extract_polys(main_floor_geom), -0.25, 0.0, [214, 192, 162, 255])
+    toilet_meshes = extrude_list(toilet_floors, -0.25, -0.05, [218, 226, 232, 255])
+    wash_meshes = extrude_list(wash_floors, -0.25, -0.20, [202, 218, 228, 255])
+    wet_floor_meshes = toilet_meshes + wash_meshes
+    sitout_floor_meshes = extrude_list(sitout_floors, -0.25, -0.15, [190, 185, 178, 255])
 
     scene = trimesh.Scene()
 
@@ -393,8 +416,7 @@ def parse_pdf_to_3d(
         if not meshes:
             return
         comb = trimesh.util.concatenate(meshes)
-        if name != "Floor_Main":
-            comb.apply_translation([-cx, -cy, 0.0])
+        comb.apply_translation([-cx, -cy, 0.0])
         scene.add_geometry(comb, node_name=name)
 
     add_group(wall_meshes + sill_meshes + header_meshes, "Walls_Plaster")
@@ -408,13 +430,13 @@ def parse_pdf_to_3d(
     glb_bytes = scene.export(file_type="glb")
 
     audit = {
-        "width_m": round(width_m, 3),
-        "depth_m": round(depth_m, 3),
-        "height_m": round(wall_height, 2),
+        "width_m": width_m,
+        "depth_m": depth_m,
+        "height_m": wall_height,
         "windows_detected": window_count,
         "doors_detected": len(door_polys),
         "rooms_labeled": len(room_labels),
-        "effective_scale_1_to": round(scale / PT_TO_METERS, 2),
+        "effective_scale_1_to": scale / PT_TO_METERS,
     }
     return glb_bytes, audit, room_labels
 
@@ -783,7 +805,7 @@ def index():
     new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.95 })
   );
   ground.rotation.x = -Math.PI / 2;
-  ground.position.y = -0.085;
+  ground.position.y = -0.26;
   ground.receiveShadow = true;
   scene.add(ground);
 
@@ -910,9 +932,9 @@ def index():
   function defaultRole(layerStr) {
     if (layerStr.startsWith('FILL | #007095') || layerStr.startsWith('FILL | #00bfff') ||
         layerStr.startsWith('STROKE | #00dd36') || layerStr.startsWith('STROKE | #7e00ff')) return 'wall';
-    if (layerStr.startsWith('STROKE | #00ffff | w=0.72') || layerStr.startsWith('STROKE | #0000ff')) return 'window';
+    if (layerStr.startsWith('STROKE | #00ffff | w=0.72') || layerStr.startsWith('STROKE | #0000ff')) return 'ignore';
     if (layerStr.startsWith('STROKE | #ff007e') || layerStr.startsWith('STROKE | #bf00ff') ||
-        layerStr.startsWith('STROKE | #007095')) return 'door';
+        layerStr.startsWith('STROKE | #007095')) return 'ignore';
     return 'ignore';
   }
 

@@ -35,6 +35,59 @@ ROOM_KEYWORDS = [
     "DRY BALCONY", "SERVICE SLAB", "TERRACE", "VERANDAH", "DRAWING ROOM", "LOUNGE"
 ]
 
+# Abbreviations seen on Indian drawings -> canonical room name (matched as the WHOLE label, after
+# dots / slashes / dashes become spaces and a trailing number like "2" in "BED-2" is dropped).
+# Single letters (D, T, K, W, V) are deliberately absent: they clash with door / window tags.
+ROOM_ALIASES = {
+    "Master Bedroom": ["M BED", "MBED", "M BEDROOM", "MASTER BED", "MBR", "M BR", "M B R", "MSTR BED", "MASTER BED ROOM", "M BED ROOM"],
+    "Bedroom": ["BED", "BED RM", "BEDRM", "BED ROOM", "BR", "B R", "KIDS BED", "KIDS ROOM", "GUEST BED", "GUEST ROOM", "CHILDREN BED", "CHILD BED"],
+    "Kitchen": ["KIT", "KITCH", "KITCHN", "KTN"],
+    "Toilet": ["WC", "W C", "TOI", "TLT", "T AND B", "T B", "BATHROOM", "C TOILET", "COMMON TOILET", "ATT TOILET", "ATTACHED TOILET", "POWDER", "POWDER ROOM"],
+    "Dining": ["DIN", "DINE", "DINNING", "DINING AREA"],
+    "Living": ["LIV", "LIVING AREA", "FAMILY", "FAMILY ROOM"],
+    "Dry Balcony": ["DB", "D B", "DRY BAL", "DRY BALC", "DRY BALCNY", "DRY BALCONY"],
+    "Balcony": ["BAL", "BALC", "BALCO", "BALCNY", "DECK"],
+    "Sitout": ["SIT OUT", "SITTING OUT"],
+    "Utility": ["UTIL", "UTY", "UTILITY AREA"],
+    "Passage": ["PASS", "PSG", "CORRIDOR", "CORR"],
+    "Store": ["STR", "STORE ROOM"],
+    "Puja": ["POOJA", "POOJA ROOM", "PRAYER", "PRAYER ROOM", "MANDIR"],
+    "Foyer": ["ENTRY", "ENTRANCE", "ENTRANCE LOBBY"],
+    "Wash Area": ["WASH", "WASH AREA"],
+    "Terrace": ["TERR", "TERRACE GARDEN"],
+    "Study": ["STUDY ROOM", "OFFICE", "HOME OFFICE", "WORK"],
+}
+_ALIAS_LOOKUP = {a: canon for canon, al in ROOM_ALIASES.items() for a in al}
+
+
+def _norm_label(text: str) -> str:
+    t = re.sub(r"[./\\\-_&()]+", " ", str(text or "").upper())
+    t = " ".join(t.split())
+    t = re.sub(r"(\s*\d+[A-Z]?)+$", "", t).strip()          # "BED 2", "TOILET-1A" -> "BED", "TOILET"
+    t = re.sub(r"^(\d+\s*)+", "", t).strip()
+    return t
+
+
+def canonical_room_name(text: str, loose: bool = False):
+    """Room name from a label (handles abbreviations). loose=True: label also carried a size
+    ("M.BED 3000X3600") so the keyword may sit among other words."""
+    t = _norm_label(text)
+    if not t:
+        return None
+    if t in _ALIAS_LOOKUP:
+        return _ALIAS_LOOKUP[t]
+    for kw in ROOM_KEYWORDS:
+        k = " ".join(re.sub(r"[-]+", " ", kw).split())
+        if k == t or (k in t and (loose or len(t) <= len(k) + 6)):
+            return "Walk-In" if "WALK" in k else kw.title()
+    if loose:
+        toks = t.split()
+        for n in (3, 2, 1):
+            if len(toks) >= n and " ".join(toks[:n]) in _ALIAS_LOOKUP:
+                return _ALIAS_LOOKUP[" ".join(toks[:n])]
+    return None
+
+
 # Universal Indian dimension regexes: meters (3.050x3.050), mm (3050x3050), ft-in (10'-6" x 12'-0")
 DIM_M_REGEX = re.compile(r"(\d+\.\d{1,3})\s*[xX×]\s*(\d+\.\d{1,3})")
 DIM_MM_REGEX = re.compile(r"\b(\d{4,5})\s*[xX×]\s*(\d{4,5})\b")
@@ -252,19 +305,16 @@ def extract_room_labels(page, scale: float, page_w: float, page_h: float, cx: fl
             dim_str, rem = parse_dimension_text(upper)
             if dim_str:
                 dims.append({"text": dim_str, "x": mx, "y": my, "used": False})
-                for kw in ROOM_KEYWORDS:
-                    if kw in rem:
-                        names.append({"name": "Walk-In" if "WALK" in kw else kw.title(), "x": mx, "y": my})
-                        break
+                nm = canonical_room_name(rem, loose=True)
+                if nm:
+                    names.append({"name": nm, "x": mx, "y": my})
                 continue
 
             if "DUCT" in upper or "WIDE" in upper or "SUNK" in upper:
                 continue
-            for kw in ROOM_KEYWORDS:
-                if kw == upper or (kw in upper and len(upper) <= len(kw) + 6):
-                    clean_name = "Walk-In" if "WALK" in kw else kw.title()
-                    names.append({"name": clean_name, "x": mx, "y": my})
-                    break
+            nm = canonical_room_name(upper)
+            if nm:
+                names.append({"name": nm, "x": mx, "y": my})
 
     return match_names_and_dims(names, dims, cx, cy)
 
@@ -452,6 +502,85 @@ def detect_wall_structure(text: str):
     return "thickness", "No wall legend found — walls at or above the RCC thickness are billed as RCC."
 
 
+def suggest_layer_roles(page, scale: float):
+    """Role suggestion per line style from what it DRAWS (independent of the office's colours):
+    thin long filled shapes / parallel line pairs 75-350 mm apart -> wall; mostly short diagonal
+    strokes -> hatch (ignore). Returns {style_key: ("wall"|"hatch", reason)}."""
+    from shapely.strtree import STRtree
+
+    page_w = page.rect.width
+    stats = {}
+    for d in page.get_drawings():
+        r = d.get("rect")
+        if r is not None and page_w > 1200 and r.x0 > page_w * 0.87:
+            continue
+        key, _ = pdf_style_key(d)
+        st = stats.setdefault(key, {"fill_wall": 0, "fill_n": 0, "segs": [], "diag_short": 0, "n_lines": 0})
+        if d.get("fill") is not None:
+            for it in d.get("items", []):
+                if it[0] in ("re", "qu"):
+                    rr = it[1] if it[0] == "re" else it[1].rect
+                    L, T = max(rr.width, rr.height) * scale, min(rr.width, rr.height) * scale
+                    st["fill_n"] += 1
+                    if 0.06 <= T <= 0.45 and L >= 0.3:
+                        st["fill_wall"] += 1
+            continue
+        for it in d.get("items", []):
+            if it[0] != "l":
+                continue
+            a, b = it[1], it[2]
+            x1, y1, x2, y2 = a.x * scale, a.y * scale, b.x * scale, b.y * scale
+            L = math.hypot(x2 - x1, y2 - y1)
+            st["n_lines"] += 1
+            ang = math.degrees(math.atan2(abs(y2 - y1), abs(x2 - x1)))
+            if 15 < ang < 75 and L < 0.65:
+                st["diag_short"] += 1
+            elif L >= 0.3 and (ang < 1.0 or ang > 89.0):
+                st["segs"].append(LineString([(x1, y1), (x2, y2)]))
+    out = {}
+    for key, st in stats.items():
+        if st["fill_n"] >= 5 and st["fill_wall"] >= 0.6 * st["fill_n"]:
+            out[key] = ("wall", f"{st['fill_wall']} thin filled wall strips")
+            continue
+        if st["n_lines"] >= 30 and st["diag_short"] >= 0.7 * st["n_lines"]:
+            out[key] = ("hatch", "hatching")
+            continue
+        segs = st["segs"][:4000]
+        if len(segs) >= 20:
+            tree = STRtree(segs)
+            paired = both = 0
+            for i, sgm in enumerate(segs):
+                c = list(sgm.coords)
+                horiz = abs(c[1][1] - c[0][1]) < abs(c[1][0] - c[0][0])
+                mid = sgm.interpolate(0.5, normalized=True)
+                sides = set()
+                for j in tree.query(sgm.buffer(0.36)):
+                    if j == i:
+                        continue
+                    o = segs[j]
+                    oc = list(o.coords)
+                    if horiz != (abs(oc[1][1] - oc[0][1]) < abs(oc[1][0] - oc[0][0])):
+                        continue
+                    gap = sgm.distance(o)
+                    if 0.075 <= gap <= 0.35:
+                        ov = sgm.buffer(gap + 0.01, cap_style=2).intersection(o).length
+                        if ov >= 0.5 * min(sgm.length, o.length):
+                            om = o.interpolate(o.project(mid))
+                            sides.add((om.y > mid.y) if horiz else (om.x > mid.x))
+                if sides:
+                    paired += 1
+                    if len(sides) == 2:
+                        both += 1
+            # A wall edge has ONE partner (the wall's other face); stair treads / stripes have
+            # neighbours on both sides -> a pattern, not walls.
+            if paired >= 20 and paired >= 0.4 * len(segs):
+                if both >= 0.5 * paired:
+                    out[key] = ("pattern", "evenly spaced parallel lines (stairs / stripes)")
+                else:
+                    out[key] = ("wall", f"{paired} parallel double-line wall edges")
+    return out
+
+
 def inspect_pdf(file_bytes: bytes):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     page = doc[0]
@@ -476,6 +605,13 @@ def inspect_pdf(file_bytes: bytes):
     except Exception:
         det_scale, det_n = None, 0
     ws, ws_reason = detect_wall_structure(page.get_text())
+    try:
+        sug = suggest_layer_roles(page, PT_TO_METERS * (det_scale or 100.0))
+    except Exception:
+        sug = {}
+    for l in layers:
+        if l["layer"] in sug:
+            l["suggested"], l["suggest_reason"] = sug[l["layer"]]
     return {
         "mode": "pdf",
         "wall_structure": ws,
@@ -949,6 +1085,69 @@ def place_openings_3d(walls_union, openings, wall_height: float, footprint=None)
     return out
 
 
+def quality_checks(audit: dict, boq: dict) -> dict:
+    """Sanity checks on a finished takeoff -> {"level": High/Medium/Low, "items": [...]}.
+    Each item: {"status": ok|warn|fail|info, "msg": ...}. Shown in the studio, BOQ and report."""
+    s = (boq or {}).get("summary", {})
+    items = []
+    add = lambda st, msg: items.append({"status": st, "msg": msg})
+    gross = float(s.get("gross_slab_sqm") or 0.0)
+    net = float(s.get("net_carpet_sqm") or 0.0)
+    walls = float(s.get("wall_footprint_sqm") or 0.0)
+
+    det, warn = audit.get("detected_scale_1_to"), audit.get("scale_warning")
+    if warn:
+        add("fail", "Scale: " + warn)
+    elif det:
+        add("ok", f"Scale 1:{det:g} confirmed by the drawing's dimension strings.")
+    elif "detected_scale_1_to" in audit:
+        add("warn", "Scale could not be checked against dimension text — verify one known length in the 2D calibrator.")
+
+    w, d = float(audit.get("width_m") or 0), float(audit.get("depth_m") or 0)
+    if max(w, d) > 150:
+        add("fail", f"Plan is {max(w, d):.0f} m long — wrong scale or a sheet frame taken as a wall.")
+
+    if gross > 0:
+        r = walls / gross
+        if 0.06 <= r <= 0.16:
+            add("ok", f"Walls are {r * 100:.1f}% of the slab (typical 6–16%).")
+        elif 0.04 <= r <= 0.22:
+            add("warn", f"Walls are {r * 100:.1f}% of the slab (typical 6–16%) — check the Wall layer roles.")
+        else:
+            add("fail", f"Walls are {r * 100:.1f}% of the slab (typical 6–16%) — Wall layer roles are probably wrong.")
+
+    lab, n_m, n_t = float(s.get("parsed_cad_text_sqm") or 0), int(s.get("dims_matched") or 0), int(s.get("dims_total") or 0)
+    if n_m >= 3 and net > 0:
+        q = lab / net
+        if 0.55 <= q <= 1.05:
+            add("ok", f"Printed room sizes ({lab:.0f} m², {n_m} rooms) agree with the measured floor ({net:.0f} m²).")
+        elif q > 1.05:
+            add("fail" if q > 1.25 else "warn",
+                f"Printed room sizes ({lab:.0f} m²) exceed the measured floor ({net:.0f} m²) — scale too small or walls / floor missing.")
+        else:
+            add("fail" if q < 0.4 else "warn",
+                f"Measured floor ({net:.0f} m²) is much larger than the labelled rooms ({lab:.0f} m²) — scale too large, extra geometry or unlabelled areas.")
+    if n_t < 3:
+        add("warn", f"Only {n_t} room label(s) read — toilets, flats and interiors fall back to defaults. Labels in English (BEDROOM, TOILET…) work best.")
+
+    pieces = audit.get("slab_pieces_sqm") or []
+    tot = sum(pieces) or 1.0
+    big = [a for a in pieces if a > 0.05 * tot]
+    if len(big) > 1:
+        add("warn", f"Slab has {len(big)} separate parts ({', '.join(f'{a:.0f}' for a in big[:4])} m²) — the sheet may hold several plans; keep one floor plan per sheet.")
+
+    tagged, placed = int(audit.get("openings_tagged") or 0), int(audit.get("openings_placed_3d") or 0)
+    if tagged:
+        add("info", f"Doors/windows: {tagged} counted from the schedule; {placed} placed in 3D.")
+    if audit.get("wall_structure") == "marked" and not audit.get("rcc_marked_walls"):
+        add("info", "Legend says walls are non-structural and no X-marked shear walls were found — RCC walls billed as 0.")
+
+    fails = sum(1 for i in items if i["status"] == "fail")
+    warns = sum(1 for i in items if i["status"] == "warn")
+    level = "Low" if fails else ("Medium" if warns >= 2 else ("High" if warns == 0 else "Medium"))
+    return {"level": level, "items": items}
+
+
 def build_3d_scene_from_geometry(
     rcc_polygons,
     masonry_lines,
@@ -1136,7 +1335,8 @@ def build_3d_scene_from_geometry(
     LEDGE_NAMES = ("SERVICE SLAB",)
     recess_area = 0.0
     try:
-        tight = foot_src.buffer(1.5, cap_style=3, join_style=2).buffer(-1.5, cap_style=3, join_style=2)
+        # round joins: mitred closing breaks down on curved walls made of many short segments
+        tight = foot_src.buffer(1.5, join_style=1).buffer(-1.5, join_style=1).buffer(0)
         tight = unary_union([Polygon(p.exterior) for p in extract_polys(tight)])
         fills = [p for p in (toilet_floors + wash_floors + sitout_floors) if p is not None and not p.is_empty]
         floor_fills = unary_union(fills) if fills else Polygon()
@@ -1286,6 +1486,7 @@ def build_3d_scene_from_geometry(
         "openings_tagged": op3d.get("tagged", 0),
         "interiors": interiors,
         "void_cut_sqm": round(unary_union(void_cuts).area, 2) if void_cuts else 0.0,
+        "slab_pieces_sqm": sorted([round(p.area, 2) for p in extract_polys(solid_footprint)], reverse=True),
         "openings_from_schedule": {c: o["count"] for c, o in (openings or {}).items()},
     }
     return glb_bytes, audit, room_labels, boq_report
@@ -1495,6 +1696,8 @@ def parse_pdf_to_3d(
     result[1]["wall_structure_reason"] = ws_reason
     result[1]["detected_scale_1_to"] = det_scale
     result[1]["scale_warning"] = scale_warning
+    result[1]["checks"] = quality_checks(result[1], result[3])
+    result[3]["summary"]["checks"] = result[1]["checks"]
     return result
 
 
@@ -1507,6 +1710,18 @@ def _dxf_openings(dxf_words):
     for o in ops.values():
         o["tags_m"] = [(x / 100.0, -y / 100.0) for x, y in o.get("tags", [])]
     return ops
+
+
+def _block_openings(block_openings):
+    """Door / window blocks counted when the DXF has no Schedule of Openings."""
+    out = {}
+    for name, o in block_openings.items():
+        is_win = bool(re.search(r"WIN|WDW|VENT|\bWN\b", name))
+        is_sld = "SLID" in name
+        kind = "slider" if is_sld else ("window" if is_win else "door")
+        h = 2.1 if kind == "door" else (2.1 if kind == "slider" else 1.2)
+        out[name] = {"w": o["w"], "h": h, "count": o["count"], "kind": kind, "tags": [], "tags_m": o["tags_m"]}
+    return out
 
 
 def parse_dxf_to_3d(
@@ -1555,79 +1770,145 @@ def parse_dxf_to_3d(
         names, dims, void_markers = [], [], []
         all_text, dxf_words = [], []
 
-        for e in msp:
+        flat_tol = 0.005 / unit_scale             # curve flattening tolerance: 5 mm, in drawing units
+        block_openings = {}
+
+        def add_text(upper, mx, my, hgt):
+            all_text.append(upper)
+            dxf_words.append((mx, -my - hgt, mx + 0.6 * hgt * len(upper), -my, upper))
+            if is_void_text(upper):
+                void_markers.append((mx, my))
+            dim_str, rem = parse_dimension_text(upper)
+            if dim_str:
+                dims.append({"text": dim_str, "x": mx, "y": my, "used": False})
+                nm = canonical_room_name(rem, loose=True)
+                if nm:
+                    names.append({"name": nm, "x": mx, "y": my})
+                return
+            if "DUCT" in upper or "WIDE" in upper or "SUNK" in upper:
+                return
+            nm = canonical_room_name(upper)
+            if nm:
+                names.append({"name": nm, "x": mx, "y": my})
+
+        def pts_of(e):
+            """Any line-like entity -> (points in metres, closed). Curves are flattened."""
+            from ezdxf import path as ezpath
+            try:
+                pth = ezpath.make_path(e)
+            except Exception:
+                return None, False
+            pts = [(v.x * unit_scale, v.y * unit_scale) for v in pth.flattening(flat_tol)]
+            closed = bool(getattr(e, "closed", False) or getattr(e, "is_closed", False) or e.dxftype() == "CIRCLE")
+            return pts, closed
+
+        def handle(e, lyr):
             etype = e.dxftype()
-            lyr = e.dxf.layer
-
-            if etype in ("TEXT", "MTEXT"):
-                raw = e.dxf.text if etype == "TEXT" else e.plain_text()
-                upper = " ".join(raw.upper().split())
-                if not upper:
-                    continue
-                pos = e.dxf.insert
-                mx, my = pos.x * unit_scale, pos.y * unit_scale
-                all_text.append(upper)
-                hgt = float(getattr(e.dxf, "height", 0.0) or getattr(e.dxf, "char_height", 0.0) or 0.0) * unit_scale or 0.2
-                dxf_words.append((mx, -my - hgt, mx + 0.6 * hgt * len(upper), -my, upper))
-                if is_void_text(upper):
-                    void_markers.append((mx, my))
-                dim_str, rem = parse_dimension_text(upper)
-                if dim_str:
-                    dims.append({"text": dim_str, "x": mx, "y": my, "used": False})
-                    for kw in ROOM_KEYWORDS:
-                        if kw in rem:
-                            names.append({"name": "Walk-In" if "WALK" in kw else kw.title(), "x": mx, "y": my})
-                            break
-                    continue
-                if "DUCT" in upper or "WIDE" in upper or "SUNK" in upper:
-                    continue
-                for kw in ROOM_KEYWORDS:
-                    if kw == upper or (kw in upper and len(upper) <= len(kw) + 6):
-                        names.append({"name": "Walk-In" if "WALK" in kw else kw.title(), "x": mx, "y": my})
-                        break
-                continue
-
+            if etype in ("TEXT", "MTEXT", "ATTRIB"):
+                raw = e.plain_text() if etype == "MTEXT" else e.dxf.text
+                upper = " ".join(str(raw).upper().split())
+                if upper:
+                    pos = e.dxf.insert
+                    hgt = float(getattr(e.dxf, "height", 0.0) or getattr(e.dxf, "char_height", 0.0) or 0.0) * unit_scale or 0.2
+                    add_text(upper, pos.x * unit_scale, pos.y * unit_scale, hgt)
+                return
             in_wall = lyr in wall_layers
-            in_s05 = lyr in sunk05_layers
-            in_s15 = lyr in sunk15_layers
-            in_s20 = lyr in sunk20_layers
+            in_s05, in_s15, in_s20 = lyr in sunk05_layers, lyr in sunk15_layers, lyr in sunk20_layers
             if not (in_wall or in_s05 or in_s15 or in_s20):
-                continue
-
+                return
+            if etype == "HATCH":
+                # solid hatch = filled region; even-odd rule handles islands
+                from ezdxf import path as ezpath
+                polys = []
+                for pth in ezpath.from_hatch(e):
+                    ring = [(v.x * unit_scale, v.y * unit_scale) for v in pth.flattening(flat_tol)]
+                    if len(ring) >= 3:
+                        pg = Polygon(ring)
+                        polys.append(pg if pg.is_valid else pg.buffer(0))
+                if not polys:
+                    return
+                geom = polys[0]
+                for pg in polys[1:]:
+                    geom = geom.symmetric_difference(pg)
+                for pg in extract_polys(geom):
+                    if in_s05 and pg.area > 0.4:
+                        toilet_floors.append(pg)
+                    elif in_s15 and pg.area > 0.4:
+                        sitout_floors.append(pg)
+                    elif in_s20 and pg.area > 0.4:
+                        wash_floors.append(pg)
+                    elif in_wall and pg.area > 1e-4 and is_real_wall(pg, max_wall_thick):
+                        rcc_polygons.append(pg)
+                return
             if etype == "LINE":
                 p1, p2 = e.dxf.start, e.dxf.end
                 ln = LineString([(p1.x * unit_scale, p1.y * unit_scale), (p2.x * unit_scale, p2.y * unit_scale)])
                 if in_wall and ln.length >= 0.08:
                     masonry_lines.append(ln)
-            elif etype == "LWPOLYLINE":
-                pts = [(p[0] * unit_scale, p[1] * unit_scale) for p in e.get_points()]
-                if len(pts) < 2:
-                    continue
-                if e.closed and len(pts) >= 3:
+                return
+            if etype in ("LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE", "ELLIPSE", "SPLINE"):
+                pts, closed = pts_of(e)
+                if not pts or len(pts) < 2:
+                    return
+                if closed and len(pts) >= 3:
                     poly = Polygon(pts)
                     if not poly.is_valid:
                         poly = poly.buffer(0)
-                    for p in extract_polys(poly):
-                        if in_s05 and p.area > 0.4:
-                            toilet_floors.append(p)
-                        elif in_s15 and p.area > 0.4:
-                            sitout_floors.append(p)
-                        elif in_s20 and p.area > 0.4:
-                            wash_floors.append(p)
+                    for pg in extract_polys(poly):
+                        if in_s05 and pg.area > 0.4:
+                            toilet_floors.append(pg)
+                        elif in_s15 and pg.area > 0.4:
+                            sitout_floors.append(pg)
+                        elif in_s20 and pg.area > 0.4:
+                            wash_floors.append(pg)
                         elif in_wall:
-                            if is_real_wall(p, max_wall_thick):
-                                rcc_polygons.append(p)
+                            if is_real_wall(pg, max_wall_thick):
+                                rcc_polygons.append(pg)
                             else:
-                                masonry_lines.append(LineString(list(p.exterior.coords)))
+                                masonry_lines.append(LineString(list(pg.exterior.coords)))
                 elif in_wall:
                     ln = LineString(pts)
                     if ln.length >= 0.08:
                         masonry_lines.append(ln)
 
+        OPENING_BLOCK = re.compile(r"(DOOR|\bDR\b|^D\d|WINDOW|\bWIN|WDW|SLID|VENT|\bWN\b)", re.I)
+
+        def walk(entities, parent_layer=None, depth=0):
+            for e in entities:
+                etype = e.dxftype()
+                lyr = e.dxf.layer
+                if parent_layer is not None and lyr == "0":
+                    lyr = parent_layer                  # CAD convention: layer 0 inside a block inherits
+                if etype == "INSERT":
+                    bname = str(getattr(e.dxf, "name", "") or "")
+                    for a in getattr(e, "attribs", []):
+                        handle(a, lyr)
+                    if OPENING_BLOCK.search(bname) and not bname.startswith("*"):
+                        try:
+                            from ezdxf import bbox as ezbbox
+                            bb = ezbbox.extents(e.virtual_entities())
+                            wdt = max(bb.size.x, bb.size.y) * unit_scale if bb.has_data else 0.0
+                        except Exception:
+                            wdt = 0.0
+                        if 0.4 <= wdt <= 4.0:
+                            ins = e.dxf.insert
+                            o = block_openings.setdefault(bname.upper(), {"w": round(wdt, 2), "count": 0, "tags": [], "tags_m": []})
+                            o["count"] += 1
+                            o["tags_m"].append((ins.x * unit_scale, ins.y * unit_scale))
+                    if depth < 6:
+                        try:
+                            walk(e.virtual_entities(), lyr, depth + 1)
+                        except Exception:
+                            pass
+                    continue
+                handle(e, lyr)
+
+        walk(msp)
+
         dxf_ws, dxf_reason = detect_wall_structure("\n".join(all_text))
         if wall_structure != "auto":
             dxf_reason = "Set manually."
-        return build_3d_scene_from_geometry(
+        result = build_3d_scene_from_geometry(
             rcc_polygons,
             masonry_lines,
             toilet_floors,
@@ -1642,12 +1923,15 @@ def parse_dxf_to_3d(
             ext_opening_pct=ext_opening_pct,
             int_opening_pct=int_opening_pct,
             void_markers=void_markers,
-            openings=_dxf_openings(dxf_words),
+            openings=(_dxf_openings(dxf_words) or _block_openings(block_openings)),
             flats_per_floor=flats_per_floor,
             wall_structure=(dxf_ws if wall_structure == "auto" else wall_structure),
             rcc_min_thick=rcc_min_thick,
             structure_note=dxf_reason,
         )
+        result[1]["checks"] = quality_checks(result[1], result[3])
+        result[3]["summary"]["checks"] = result[1]["checks"]
+        return result
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)

@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+<title>Interactive 3D Apartment Walkthrough</title>
+<style>
+  body { margin: 0; overflow: hidden; font-family: 'Segoe UI', system-ui, sans-serif; background: #f1f5f9; }
+  #bar { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; background: rgba(15,23,42,0.88); padding: 8px 12px; border-radius: 10px; z-index: 10; box-shadow: 0 6px 20px rgba(0,0,0,0.25); }
+  button { background: #334155; color: #fff; border: none; padding: 7px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  button:hover { background: #0284c7; }
+  button.on { background: #0284c7; }
+  canvas { touch-action: none; display: block; }
+  @media (max-width: 820px) {
+    #bar { top: calc(8px + env(safe-area-inset-top)); left: 8px; right: 8px; transform: none; overflow-x: auto; flex-wrap: nowrap; }
+    #bar button { white-space: nowrap; flex-shrink: 0; min-height: 38px; font-size: 13px; }
+  }
+</style>
+<script type="importmap">__IMPORTMAP__</script>
+</head>
+<body>
+<div id="bar">
+  <button id="lblBtn" class="on">Labels: ON</button>
+  <button id="topBtn">Top View</button>
+  <button id="isoBtn">3D Iso</button>
+  <button id="skyBtn">Sky: Daylight</button>
+  <button id="intBtn" class="on">Interiors: ON</button>
+  <button id="walkBtn" style="background:#16a34a;">Walkthrough</button>
+</div>
+<script type="module">
+  import * as THREE from 'three';
+  import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+  import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+  import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+  import { createWalkthrough } from 'arch3d/walk';
+  import { buildInteriors } from 'arch3d/interiors';
+  const GLB_B64 = "__GLB_B64__";
+  const ROOM_LABELS = __LABELS_JSON__;
+  const INTERIORS = __INTERIORS_JSON__;
+  const WALL_COLOR = "__WALL_COLOR__";
+  const FLOOR_STYLE = "__FLOOR_STYLE__";
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xf1f5f9);
+  const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.1, 1000);
+  camera.position.set(22, 26, 24);
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+  document.body.appendChild(renderer.domElement);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xe2e8f0, 0.95));
+  const sun = new THREE.DirectionalLight(0xfff8eb, 1.35);
+  sun.position.set(28, 45, 22); sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.camera.left = -45; sun.shadow.camera.right = 45;
+  sun.shadow.camera.top = 45; sun.shadow.camera.bottom = -45;
+  sun.shadow.bias = -0.0002; sun.shadow.normalBias = 0.04;
+  scene.add(sun);
+
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(240, 240),
+    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.95 })
+  );
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -0.26; ground.receiveShadow = true;
+  scene.add(ground);
+
+  function makeWoodTexture() {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+    const g = c.getContext('2d'); g.fillStyle = '#c8a882'; g.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 8; i++) {
+      const s = (i % 3) * 7 - 7;
+      g.fillStyle = `rgb(${202+s},${168+s},${128+s})`;
+      g.fillRect(0, i * 64, 512, 62);
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(0.35, 0.35); t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }
+  function makeTileTexture(bg, grout, n) {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+    const g = c.getContext('2d'); g.fillStyle = bg; g.fillRect(0, 0, 512, 512);
+    g.strokeStyle = grout; g.lineWidth = 3;
+    for (let i = 0; i <= n; i++) {
+      const p = i * (512 / n);
+      g.beginPath(); g.moveTo(p, 0); g.lineTo(p, 512); g.stroke();
+      g.beginPath(); g.moveTo(0, p); g.lineTo(512, p); g.stroke();
+    }
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(0.5, 0.5); t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }
+  function applyWorldUVs(mesh) {
+    const pos = mesh.geometry.attributes.position; if (!pos) return;
+    const uvs = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) { uvs[i*2] = pos.getX(i); uvs[i*2+1] = pos.getY(i); }
+    mesh.geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+
+  const mainTex = FLOOR_STYLE === 'oak' ? makeWoodTexture() : (FLOOR_STYLE === 'tile' ? makeTileTexture('#ebe6dd','#cfc8bc',4) : makeTileTexture('#f1f3f5','#dce1e6',2));
+  const wetTex = makeTileTexture('#dce6ec', '#b5c4ce', 6);
+  const deckTex = makeTileTexture('#b8afa4', '#8e857a', 5);
+
+  const labelGroup = new THREE.Group();
+  ROOM_LABELS.forEach(l => {
+    const c = document.createElement('canvas'); c.width = 360; c.height = 110;
+    const g = c.getContext('2d');
+    g.fillStyle = 'rgba(15,23,42,0.84)'; g.beginPath(); g.roundRect(8,8,344,94,18); g.fill();
+    g.strokeStyle = 'rgba(56,189,248,0.85)'; g.lineWidth = 3; g.stroke();
+    g.fillStyle = '#fff'; g.font = 'bold 28px Segoe UI, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(l.name.toUpperCase(), 180, l.dim ? 40 : 56);
+    if (l.dim) { g.fillStyle = '#38bdf8'; g.font = '600 22px Segoe UI, sans-serif'; g.fillText(l.dim, 180, 76); }
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+    sp.scale.set(2.15, 0.66, 1); sp.position.set(l.x, 1.85, -l.y); sp.renderOrder = 500;
+    labelGroup.add(sp);
+  });
+  scene.add(labelGroup);
+
+  const binStr = atob(GLB_B64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+
+  let modelSpan = 25;
+  let shareModel = null;
+  new GLTFLoader().parse(bytes.buffer, '', (gltf) => {
+    const m = gltf.scene; m.rotation.x = -Math.PI / 2;
+    m.traverse((c) => {
+      if (!c.isMesh) return;
+      c.geometry.computeVertexNormals();
+      const tag = (c.name + ' ' + (c.parent ? c.parent.name : '')).toLowerCase();
+      if (tag.includes('walls_plaster')) {
+        c.material = new THREE.MeshStandardMaterial({ color: WALL_COLOR, roughness: 0.88, metalness: 0.02, flatShading: true });
+        c.castShadow = true; c.receiveShadow = true;
+      } else if (tag.includes('window_frames')) {
+        c.material = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.4, flatShading: true });
+        c.castShadow = true; c.receiveShadow = true;
+      } else if (tag.includes('window_glass')) {
+        c.material = new THREE.MeshStandardMaterial({
+          color: 0x0ea5e9, transparent: true, opacity: 0.36,
+          roughness: 0.08, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide
+        });
+        c.renderOrder = 200;
+      } else if (tag.includes('doors_wood')) {
+        c.material = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.55, flatShading: true });
+        c.castShadow = true; c.receiveShadow = true;
+      } else if (tag.includes('floor_main')) {
+        applyWorldUVs(c);
+        c.material = new THREE.MeshStandardMaterial({ map: mainTex, roughness: 0.65, flatShading: true });
+        c.receiveShadow = true;
+      } else if (tag.includes('floor_wet')) {
+        applyWorldUVs(c);
+        c.material = new THREE.MeshStandardMaterial({ map: wetTex, roughness: 0.35, flatShading: true });
+        c.receiveShadow = true;
+      } else if (tag.includes('floor_sitout')) {
+        applyWorldUVs(c);
+        c.material = new THREE.MeshStandardMaterial({ map: deckTex, roughness: 0.82, flatShading: true });
+        c.receiveShadow = true;
+      }
+    });
+    scene.add(m);
+    shareModel = m;
+    const box3 = new THREE.Box3().setFromObject(m);
+    const size = box3.getSize(new THREE.Vector3());
+    modelSpan = Math.max(size.x, size.z, 15);
+    camera.position.set(modelSpan * 0.7, modelSpan * 0.85, modelSpan * 0.75);
+    controls.target.set(0, 0, 0);
+  });
+
+  let showL = true, day = true;
+  document.getElementById('lblBtn').onclick = (e) => { showL = !showL; labelGroup.visible = showL; e.target.innerText = showL ? 'Labels: ON' : 'Labels: OFF'; e.target.classList.toggle('on', showL); };
+  document.getElementById('topBtn').onclick = () => { camera.position.set(0, modelSpan * 1.25, 0.01); controls.target.set(0, 0, 0); };
+  document.getElementById('isoBtn').onclick = () => { camera.position.set(modelSpan * 0.7, modelSpan * 0.85, modelSpan * 0.75); controls.target.set(0, 0, 0); };
+  document.getElementById('skyBtn').onclick = (e) => { day = !day; scene.background = new THREE.Color(day ? 0xf1f5f9 : 0x0f172a); ground.material.color.setHex(day ? 0xe2e8f0 : 0x1e293b); e.target.innerText = day ? 'Sky: Daylight' : 'Sky: Night'; };
+  window.addEventListener('resize', () => { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+  const interiorsGroup = buildInteriors(THREE, INTERIORS);
+  scene.add(interiorsGroup);
+  const intBtn = document.getElementById('intBtn');
+  if (!INTERIORS.length) intBtn.style.display = 'none';
+  intBtn.onclick = (e) => { interiorsGroup.visible = !interiorsGroup.visible; e.target.innerText = interiorsGroup.visible ? 'Interiors: ON' : 'Interiors: OFF'; e.target.classList.toggle('on', interiorsGroup.visible); };
+  const walk = createWalkthrough({ THREE, PointerLockControls, camera, renderer, orbit: controls, labelGroup,
+    getModel: () => shareModel, getLabels: () => ROOM_LABELS, getInteriors: () => interiorsGroup });
+  window.__arch3d = { scene, camera, controls, walk };
+  document.getElementById('walkBtn').onclick = () => walk.start();
+  const clock = new THREE.Clock();
+  (function anim() {
+    requestAnimationFrame(anim);
+    const dt = Math.min(clock.getDelta(), 0.1);
+    if (walk.active()) walk.update(dt); else controls.update();
+    renderer.render(scene, camera);
+  })();
+</script>
+</body>
+</html>

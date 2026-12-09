@@ -279,11 +279,82 @@ def recalc_boq(request: Request, payload: dict = Body(...)):
             include_provisional=payload.get("include_provisional"),
             single_unit=payload.get("single_unit"),
             use_labeled_carpet=payload.get("use_labeled_carpet"),
+            structural=payload.get("structural"),
         )
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, AttributeError) as e:
         return JSONResponse({"status": "error", "message": f"Invalid value: {e}"}, status_code=400)
     S["boq"] = updated
     return JSONResponse({"status": "ok", "boq": updated})
+
+
+# ---------------- Rate library: named rate sets (city / project), saved on this PC ----------------
+RATE_LIB = Path(os.environ.get("ARCH3D_DATA", Path(__file__).resolve().parent / "data")) / "rate_library.json"
+_rate_lock = threading.Lock()
+_RATE_NAME = re.compile(r"^[\w .,()&+-]{1,60}$")
+_RATE_CODE = re.compile(r"^[A-Z]{2,4}-\d{2}$")
+
+
+def _load_rate_lib() -> dict:
+    try:
+        d = json.loads(RATE_LIB.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_rate_lib(d: dict):
+    RATE_LIB.parent.mkdir(parents=True, exist_ok=True)
+    tmp = RATE_LIB.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, RATE_LIB)
+
+
+@app.get("/rates/library")
+def rate_library_list():
+    lib = _load_rate_lib()
+    return {"sets": [{"name": k, "count": len(v.get("rates", {})), "saved": v.get("saved", "")} for k, v in sorted(lib.items())]}
+
+
+@app.get("/rates/library/{name}")
+def rate_library_get(name: str):
+    v = _load_rate_lib().get(name)
+    if not v:
+        return JSONResponse({"status": "error", "message": "No such rate set."}, status_code=404)
+    return {"name": name, "rates": v.get("rates", {}), "saved": v.get("saved", "")}
+
+
+@app.post("/rates/library")
+def rate_library_save(payload: dict = Body(...)):
+    name = str(payload.get("name", "")).strip()
+    if not _RATE_NAME.match(name):
+        return JSONResponse({"status": "error", "message": "Name: 1-60 letters, digits, spaces or . , ( ) & + -"}, status_code=400)
+    rates = {}
+    for code, val in (payload.get("rates") or {}).items():
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            continue
+        if _RATE_CODE.match(str(code)) and 0 <= v <= 1e8:
+            rates[str(code)] = v
+    if not rates:
+        return JSONResponse({"status": "error", "message": "No valid rates to save."}, status_code=400)
+    with _rate_lock:
+        lib = _load_rate_lib()
+        if name not in lib and len(lib) >= 200:
+            return JSONResponse({"status": "error", "message": "Library full (200 sets)."}, status_code=400)
+        lib[name] = {"rates": rates, "saved": time.strftime("%Y-%m-%d %H:%M")}
+        _save_rate_lib(lib)
+    return {"status": "ok", "name": name, "count": len(rates)}
+
+
+@app.delete("/rates/library/{name}")
+def rate_library_delete(name: str):
+    with _rate_lock:
+        lib = _load_rate_lib()
+        if lib.pop(name, None) is None:
+            return JSONResponse({"status": "error", "message": "No such rate set."}, status_code=404)
+        _save_rate_lib(lib)
+    return {"status": "ok"}
 
 
 @app.get("/share.html")

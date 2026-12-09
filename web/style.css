@@ -90,3 +90,19 @@ html, body { -webkit-text-size-adjust: 100%; }
   #closePanel { display: block; position: absolute; top: calc(10px + env(safe-area-inset-top)); right: 10px; width: 40px; height: 40px; padding: 0; font-size: 18px; background: #334155; }
   #sidebar h2 { padding-right: 48px; }
 }
+
+/* Estimation tools (rate library, structural input) */
+.est-tools { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; margin:0 0 14px 0; }
+.est-box { background:#0f172a; border:1px solid #1e293b; border-radius:8px; padding:10px 12px; }
+.est-h { font-weight:600; color:#e2e8f0; font-size:13px; margin-bottom:8px; }
+.est-h span { font-weight:400; color:#94a3b8; font-size:11px; margin-left:6px; }
+.est-row { display:flex; gap:6px; margin-bottom:6px; }
+.est-row select, .est-row input { flex:1; min-width:0; }
+.est-row button { width:auto; padding:6px 12px; font-size:12px; }
+.est-row button.ghost { background:transparent; border:1px solid #475569; color:#cbd5e1; }
+.est-grid { display:grid; grid-template-columns:1fr 1fr; gap:6px 10px; }
+.est-grid label { display:flex; flex-direction:column; font-size:11px; color:#94a3b8; gap:3px; }
+.est-grid .pair { display:flex; gap:4px; }
+.est-grid .pair input { min-width:0; flex:1; }
+.est-msg { font-size:11px; color:#94a3b8; margin-top:6px; line-height:1.4; }
+@media (max-width: 760px) { .est-grid { grid-template-columns:1fr; } }

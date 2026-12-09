@@ -47,6 +47,11 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 - **Auto layer roles**: besides the colour list, each line style is judged by what it draws — thin filled wall strips or parallel line pairs 75–350 mm apart → Wall (marked "auto"); evenly spaced stripes (stairs) and hatching are not walls.
 - **DXF**: blocks (INSERT, nested, layer-0 inheritance), block attributes, ARC / CIRCLE / ELLIPSE / SPLINE, polyline bulges, old POLYLINE and solid HATCH on wall layers are read. Without a Schedule of Openings, DOOR / WIN / SLIDER blocks are counted with their real width.
 
+## Estimation tools (BOQ tab)
+- **Rate library** — save the current rate column under a name (city, project, year) and apply it to any later drawing. Saved on the PC running the studio (`data/rate_library.json`, not in git), so the office PC and phones share it. Set `ARCH3D_DATA` to keep it elsewhere.
+- **Structure from RCC drawings** — type columns (count, W × D) and total beam length (W × D) per floor. Adds RCC-06 Columns and RCC-07 Beams (only the part below the slab), their steel (180 / 150 kg per m³) and formwork; the 15 % provisional beam allowance drops to 5 % (staircase only).
+- **Door & window materials** — from the drawing's Schedule of Openings: shutters by type and size, door frame running metres, hardware sets, window/slider frame running metres and glass area.
+
 ## 3D viewer
 - **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
 - **Walkthrough**: click **Walkthrough** (studio and the shared client HTML). W A S D / arrow keys move, mouse looks, Shift runs, Esc exits. Eye height 1.6 m; walls block you (window sills too), doors don't. Needs a desktop browser with a mouse.

@@ -376,3 +376,63 @@ def test_dxf_blocks_arcs_and_hatch_walls(tmp_path):
     assert (audit["width_m"], audit["depth_m"]) == (10.0, 8.0)                   # block walls + hatch wall found
     assert s["gross_slab_sqm"] == pytest.approx(80.0, abs=0.3)
     assert audit["doors_detected"] == 2                                          # DOOR-900 blocks counted
+
+
+# ---------------- Phase 3: estimation ----------------
+def _simple_boq(openings=None):
+    from shapely.geometry import box
+    from boq_industrial import compute_industrial_boq
+    outer = box(0, 0, 10, 8)
+    walls = outer.difference(box(0.23, 0.23, 9.77, 7.77))
+    return compute_industrial_boq(walls, outer, floor_height=3.0, slab_thickness=0.15, openings=openings)
+
+
+def test_structural_columns_and_beams_are_added():
+    from boq_industrial import recalculate_boq_totals
+    boq = _simple_boq()
+    by0 = {it["code"]: dict(it) for it in boq["items"]}
+    total0 = boq["summary"]["financials"]["direct_cost_1_flr"]
+    recalculate_boq_totals(boq, structural={"cols_n": 10, "col_w": 0.23, "col_d": 0.6,
+                                            "beam_len": 40, "beam_w": 0.23, "beam_d": 0.45})
+    by = {it["code"]: it for it in boq["items"]}
+    clear = boq["summary"]["assumptions"]["clear_height_m"]
+    assert by["RCC-06"]["net_qty"] == pytest.approx(10 * 0.23 * 0.6 * clear, abs=0.01)
+    assert by["RCC-07"]["net_qty"] == pytest.approx(40 * 0.23 * 0.30, abs=0.01)     # only below the slab
+    steel_add = by["RCC-06"]["net_qty"] * 0.18 + by["RCC-07"]["net_qty"] * 0.15
+    assert by["RCC-03"]["net_qty"] == pytest.approx(by0["RCC-03"]["net_qty"] + steel_add, abs=0.01)
+    assert by["RCC-04"]["net_qty"] > by0["RCC-04"]["net_qty"]
+    assert by["RCC-05"]["net_qty"] == pytest.approx(by0["RCC-05"]["net_qty"] / 3, abs=0.01)
+    assert any("RMC" in m["material"] and m["qty_1_flr"] > 0 for m in boq["materials"])
+    # clearing the input restores the original estimate
+    recalculate_boq_totals(boq, structural={})
+    assert boq["summary"]["financials"]["direct_cost_1_flr"] == pytest.approx(total0, abs=1)
+    with pytest.raises(ValueError):
+        recalculate_boq_totals(boq, structural={"cols_n": -1})
+
+
+def test_door_and_window_material_takeoff():
+    ops = {"D1": {"w": 0.9, "h": 2.1, "count": 6, "kind": "door"},
+           "D2": {"w": 0.75, "h": 2.1, "count": 4, "kind": "door"},
+           "W1": {"w": 1.5, "h": 1.2, "count": 5, "kind": "window"},
+           "SL1": {"w": 2.4, "h": 2.1, "count": 2, "kind": "slider"}}
+    mats = {m["material"]: m["qty_1_flr"] for m in _simple_boq(ops)["materials"]}
+    assert mats["Flush door shutter D1 (900×2100 mm)"] == 6
+    assert mats["WPC / FRP toilet door shutter D2 (750×2100 mm)"] == 4
+    assert mats["Door hardware sets (hinges, lock / latch, stopper)"] == 10
+    assert mats["Door frames (2 jambs + head)"] == pytest.approx((6 * 5.1 + 4 * 4.95) * 1.05, abs=0.01)
+    glass = (5 * 1.8 + 2 * 5.04) * 0.88 * 1.05
+    assert mats["Glass (toughened / clear, net of frames)"] == pytest.approx(glass, abs=0.01)
+    assert mats["Window hardware sets (handles, rollers / hinges)"] == 7
+
+
+def test_rate_library_roundtrip(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(main, "RATE_LIB", tmp_path / "lib.json")
+    c = TestClient(main.app)
+    assert c.get("/rates/library").json()["sets"] == []
+    r = c.post("/rates/library", json={"name": "Pune 2026", "rates": {"RCC-01": 7000, "MSN-01": "6100", "bad": 5, "FIN-01": -3}})
+    assert r.json() == {"status": "ok", "name": "Pune 2026", "count": 2}
+    assert c.get("/rates/library/Pune 2026").json()["rates"] == {"RCC-01": 7000.0, "MSN-01": 6100.0}
+    assert c.post("/rates/library", json={"name": "../x<script>", "rates": {"RCC-01": 1}}).status_code == 400
+    assert c.delete("/rates/library/Pune 2026").json()["status"] == "ok"
+    assert c.get("/rates/library/Pune 2026").status_code == 404

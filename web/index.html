@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#0f172a" />
+<title>Arch3D Exact Studio v2.1 + BOQ</title>
+<link rel="stylesheet" href="/static/style.css" />
+<script type="importmap">
+{
+  "imports": {
+    "three": "/static/vendor/three/build/three.module.js",
+    "three/addons/": "/static/vendor/three/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+  <div id="sidebar">
+    <button id="closePanel" aria-label="Close settings">&#10005;</button>
+    <h2>Arch3D Exact Studio v2.1</h2>
+    <div id="lanInfo" style="font-size:11px;color:#93c5fd;line-height:1.4;"></div>
+    <div>
+      <label>Upload Vector Layout (.PDF or .DXF)</label>
+      <input type="file" id="cadFile" accept=".pdf,.dxf" />
+    </div>
+    <button class="sec" id="inspectBtn">1. Inspect Layers &amp; 2D Preview</button>
+    <div id="layerBox" style="display:none;"></div>
+    <div class="row">
+      <div>
+        <label>PDF Scale (1:X)</label>
+        <input type="number" id="pdfScale" value="100" step="0.01" />
+      </div>
+      <div>
+        <label>Wall Height (m)</label>
+        <input type="number" id="wallHeight" value="3.0" step="0.1" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Slab Thick (m)</label>
+        <input type="number" id="slabThick" value="0.15" step="0.01" />
+      </div>
+      <div>
+        <label>Ext Open Ded (%)</label>
+        <input type="number" id="extOpenPct" value="18" step="1" />
+      </div>
+      <div>
+        <label>Int Open Ded (%)</label>
+        <input type="number" id="intOpenPct" value="12" step="1" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Typical Floors</label>
+        <input type="number" id="numFloors" value="1" min="1" step="1" />
+      </div>
+      <div>
+        <label>Contingency (%)</label>
+        <input type="number" id="contPct" value="3" step="0.5" />
+      </div>
+      <div>
+        <label>GST (%)</label>
+        <input type="number" id="gstPct" value="18" step="1" />
+      </div>
+    </div>
+    <div class="row" id="boqModeWrap">
+      <div>
+        <label>BOQ Estimate Mode</label>
+        <select id="boqMode" onchange="if(typeof recalcBOQ==='function') recalcBOQ();">
+          <option value="1" selected>Full Floor Plan (Turnkey: Civil + Doors/MEP)</option>
+          <option value="2">Single Flat / Unit (No Lifts, 50% Facade)</option>
+          <option value="3">Single Flat (Labeled Rooms Carpet, No Lifts)</option>
+          <option value="0">Civil &amp; Core Finishes Only</option>
+        </select>
+      </div>
+      <div style="flex:0 0 95px;">
+        <label>Flats / Floor</label>
+        <input type="number" id="flatsPerFloor" value="0" min="0" step="1" title="0 = auto-detect from Kitchen/Living labels (falls back to 1)" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Wall Structure</label>
+        <select id="wallStructure">
+          <option value="auto" selected>Auto (read drawing legend)</option>
+          <option value="none">All walls non-structural (AAC)</option>
+          <option value="thickness">Walls ≥ threshold are RCC</option>
+        </select>
+      </div>
+      <div style="flex:0 0 95px;">
+        <label>RCC ≥ (mm)</label>
+        <input type="number" id="rccMinMm" value="175" min="50" max="1000" step="5" />
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>Wall Color</label>
+        <input type="color" id="wallColor" value="#f5f1e8" style="height:34px;padding:2px;" />
+      </div>
+      <div>
+        <label>Floor Style</label>
+        <select id="floorStyle">
+          <option value="oak">Warm Oak Wood</option>
+          <option value="tile">Matte Ivory Tile</option>
+          <option value="marble">Light Marble</option>
+        </select>
+      </div>
+    </div>
+    <div id="calStatus" style="font-size:11px;color:#4ade80;">Ready — calibrate exact scale in 2D Tab if needed.</div>
+    <button id="runBtn">2. Render 3D &amp; Generate BOQ</button>
+    <div class="row">
+      <a id="dlBtn" class="dl" href="/model.glb" download="exact_apartment.glb">Download .GLB</a>
+      <a id="boqDlBtn" class="boq-dl" href="/boq.csv" download="arch3d_boq_report.csv">Download BOQ (.CSV)</a>
+    </div>
+    <div class="row">
+      <a id="shareBtn" class="share" href="/share.html" download="client_3d_view.html">Share Client 3D (.HTML)</a>
+      <button class="sec" id="openClientBtn" style="display:none;">Open Client 3D Tab</button>
+    </div>
+    <div id="audit">Upload <b>.pdf</b> or <b>.dxf</b> → Click <b>1. Inspect</b> → Click <b>2. Render 3D &amp; Generate BOQ</b>.</div>
+  </div>
+
+  <div id="main">
+    <div id="tabs">
+      <button id="menuBtn" aria-label="Settings">&#9776;</button>
+      <div class="tab-group">
+        <div class="tab" id="tab2d">2D PDF Scale Calibrator</div>
+        <div class="tab active" id="tab3d">3D Exact Studio</div>
+        <div class="tab" id="tabBoq">BOQ Estimation Report</div>
+      </div>
+      <div class="view-tools">
+        <button id="labelsBtn" class="active-tool">Room Labels: ON</button>
+        <button id="measureBtn">Tape Measure: OFF</button>
+        <button id="clearMeasureBtn" style="display:none;">Clear Tape</button>
+        <button id="themeBtn">Sky: Daylight</button>
+        <button id="topBtn">Top View</button>
+        <button id="isoBtn">3D Iso</button>
+        <button id="interiorsBtn" class="active-tool">Interiors: ON</button>
+        <button id="walkBtn" style="background:#16a34a;">Walkthrough</button>
+      </div>
+    </div>
+    <div id="view2d">
+      <div id="calBar">
+        <span>Click <b>Point A</b> &amp; <b>Point B</b> on any known wall:</span>
+        <input type="number" id="knownLen" value="4.55" step="0.01" />
+        <span>meters</span>
+        <button id="lockScaleBtn" class="warn">Lock Scale</button>
+        <button id="clearPtsBtn" class="sec">Clear</button>
+      </div><br/>
+      <canvas id="calCanvas"></canvas>
+    </div>
+    <div id="view3d">
+      <div id="measureHud"></div>
+    </div>
+    <div id="viewBoq">
+      <div id="boqContainer" style="max-width:1100px;margin:0 auto;">
+        <p style="color:#94a3b8;">Render a 3D model first to view the automated BOQ report here.</p>
+      </div>
+    </div>
+  </div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -35,3 +35,5 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+# Web app templates are source files (the rule above ignores generated HTML)
+!web/*.html

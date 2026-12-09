@@ -17,6 +17,17 @@ uvicorn main:app --reload
 ```
 Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 
+### Use it on your phone
+`start_arch3d.bat` listens on your Wi-Fi. On the computer, the studio sidebar shows the address to open on a phone on the same Wi-Fi (e.g. `http://192.168.1.20:8000`). If the phone cannot connect, allow Python through Windows Firewall for Private networks. On a phone the settings open from the ☰ button; the walkthrough uses an on-screen joystick (left) and drag-to-look. The downloaded client HTML (Share Client 3D) also works on phones, fully offline.
+
+### Project layout
+- `engine.py` — reads PDF/DXF, measures, builds the 3D model (no web code)
+- `boq_industrial.py` — BOQ quantities, rates, Excel / CSV / printable report
+- `interiors.py` — automatic furniture layouts
+- `main.py` — web server: per-browser sessions and the API
+- `web/` — studio page (`index.html`, `app.js`, `style.css`), `walk.js`, `interiors.js`, client page template, and a bundled copy of Three.js (`web/vendor`, MIT) so everything works offline
+- Several people can use one server at the same time; each browser has its own model and BOQ.
+
 ## Drawing conventions the geometry engine understands
 - **Walls** as filled polygons, closed polylines, **or double lines** (two parallel edges up to 400 mm apart; open door/window jambs are closed automatically).
 - **Slab cut-outs** are removed only where the drawing labels them `DUCT`, `SHAFT`, `OTS`, `CUT OUT` or `VOID`. Unlabelled rooms always stay in the slab.

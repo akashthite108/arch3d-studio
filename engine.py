@@ -977,110 +977,192 @@ def find_wall_gaps(walls_union, min_w: float = 0.45, max_w: float = 3.2, max_thi
     return gaps
 
 
+def _gap_sides(g, fp_p, w_p):
+    """external: a 3 m sight line square to the opening leaves the slab on one side without hitting
+    a wall (windows look OUT). door_ok: 0.6 m of open floor on BOTH sides (a doorway)."""
+    (cx, cy), (ux, uy), t = g["c"], g["u"], g["t"]
+    vx, vy = -uy, ux
+    ext, clear = False, True
+    for sgn in (1, -1):
+        sx, sy = cx + sgn * vx * (t / 2 + 0.02), cy + sgn * vy * (t / 2 + 0.02)
+        ray = LineString([(sx, sy), (cx + sgn * vx * 3.0, cy + sgn * vy * 3.0)])
+        if not w_p.intersects(ray) and not fp_p.contains(ray):
+            ext = True
+        near = LineString([(sx, sy), (cx + sgn * vx * (t / 2 + 0.6), cy + sgn * vy * (t / 2 + 0.6))])
+        if w_p.intersects(near):
+            clear = False
+    g["external"], g["door_ok"] = ext, clear
+
+
+def _strip(c, u, along, half_u, half_v):
+    (cx, cy), (ux, uy) = c, u
+    vx, vy = -uy, ux
+    px, py = cx + ux * along, cy + uy * along
+    return Polygon([(px - ux * half_u - vx * half_v, py - uy * half_u - vy * half_v),
+                    (px + ux * half_u - vx * half_v, py + uy * half_u - vy * half_v),
+                    (px + ux * half_u + vx * half_v, py + uy * half_u + vy * half_v),
+                    (px - ux * half_u + vx * half_v, py - uy * half_u + vy * half_v)])
+
+
+def _wall_cut_at(walls_union, tx, ty, width, max_dist=0.3):
+    """For a tag drawn ON a wall that has no gap (opening drawn through the wall, common for
+    windows / ventilators): find the wall under the tag and a straight run long enough for the
+    schedule width. Returns a gap-like dict or None."""
+    from shapely.ops import nearest_points
+    T = Point(tx, ty)
+    if walls_union.distance(T) > max_dist:
+        return None
+    p = T if walls_union.contains(T) else nearest_points(walls_union, T)[0]
+    local = walls_union.intersection(p.buffer(max(1.2, width)))
+    best, bd = None, 1e9
+    for poly in extract_polys(local):
+        for ring in [poly.exterior] + list(poly.interiors):
+            cs = list(ring.coords)
+            for a, b in zip(cs[:-1], cs[1:]):
+                L = math.hypot(b[0] - a[0], b[1] - a[1])
+                if L < 0.3:
+                    continue
+                d = LineString([a, b]).distance(p)
+                if d < bd:
+                    bd, best = d, ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
+    if best is None:
+        return None
+    ux, uy = best
+    vx, vy = -uy, ux
+    chord = LineString([(p.x - vx * 0.6, p.y - vy * 0.6), (p.x + vx * 0.6, p.y + vy * 0.6)]).intersection(walls_union.buffer(0.002))
+    pieces = [g for g in getattr(chord, "geoms", [chord]) if g.length > 0]
+    if not pieces:
+        return None
+    piece = min(pieces, key=lambda g: g.distance(p))
+    t = piece.length
+    if not (0.07 <= t <= 0.42):
+        return None
+    m = piece.interpolate(0.5, normalized=True)
+    wall_ok = walls_union.buffer(0.015)
+    for shift in (0.0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.45, -0.45, 0.6, -0.6):
+        c = (m.x + ux * shift, m.y + uy * shift)
+        rect = _strip(c, (ux, uy), 0.0, width / 2, t / 2 + 0.005)
+        if rect.difference(wall_ok).area < 0.04 * rect.area:
+            return {"c": c, "u": (ux, uy), "w": width, "t": t, "poly": rect, "cut": True}
+    return None
+
+
+def _build_opening(out, o, g, wall_height):
+    WALL, FRAME, GLASS, WOOD = [242, 238, 230, 255], [45, 55, 68, 255], [14, 165, 233, 120], [139, 90, 43, 255]
+    (cx, cy), (ux, uy), w = g["c"], g["u"], g["w"]
+    vx, vy = -uy, ux
+    rect, kind = g["poly"], o["kind"]
+    if kind in ("door", "fire"):
+        head = min(o["h"], wall_height - 0.05)
+        out["walls"] += extrude_list([rect], head, wall_height, WALL)               # wall above the door
+        lw = min(w, o["w"] + 0.1) * 0.95                                            # leaf: schedule width
+        hx, hy = cx - ux * w / 2.0, cy - uy * w / 2.0                               # hinged on one jamb, open 90°
+        leaf = Polygon([(hx, hy), (hx + ux * 0.045, hy + uy * 0.045),
+                        (hx + ux * 0.045 + vx * lw, hy + uy * 0.045 + vy * lw), (hx + vx * lw, hy + vy * lw)])
+        out["doors"] += extrude_list([leaf], 0.0, min(head, 2.4), WOOD)
+        out["frames"] += extrude_list([_strip(g["c"], g["u"], -w / 2 + 0.02, 0.02, g["t"] / 2 + 0.01),
+                                       _strip(g["c"], g["u"], w / 2 - 0.02, 0.02, g["t"] / 2 + 0.01)], 0.0, head, FRAME)
+        out["frames"] += extrude_list([_strip(g["c"], g["u"], 0.0, w / 2, g["t"] / 2 + 0.01)], head - 0.04, head, FRAME)
+        return
+    if kind == "vent" or (o["w"] <= 0.9 and o["h"] <= 0.75):
+        head = min(2.1, wall_height - 0.3)                                          # ventilator: high, small
+    else:
+        head = min(max(o["h"], 2.1), wall_height - 0.05) if kind == "slider" or o["h"] >= 2.0 else 2.1
+    sill = max(0.0, head - o["h"])
+    if sill > 0.01:
+        out["walls"] += extrude_list([rect], 0.0, sill, WALL)                      # wall below the sill
+    out["walls"] += extrude_list([rect], head, wall_height, WALL)                  # lintel above
+    S = lambda along, hu, hv: _strip(g["c"], g["u"], along, hu, hv)
+    fw = 0.04
+    out["frames"] += extrude_list([S(-w / 2 + fw / 2, fw / 2, 0.03), S(w / 2 - fw / 2, fw / 2, 0.03)], sill, head, FRAME)
+    out["frames"] += extrude_list([S(0.0, w / 2, 0.03)], sill, sill + fw, FRAME)
+    out["frames"] += extrude_list([S(0.0, w / 2, 0.03)], head - fw, head, FRAME)
+    out["glass"] += extrude_list([S(0.0, w / 2 - fw, 0.01)], sill + fw, head - fw, GLASS)
+    n_mull = int(w // 1.2)                                                         # mullions every ~1.2 m
+    for k in range(1, n_mull + 1):
+        out["frames"] += extrude_list([S(-w / 2 + w * k / (n_mull + 1), 0.02, 0.03)], sill + fw, head - fw, FRAME)
+
+
 def place_openings_3d(walls_union, openings, wall_height: float, footprint=None):
-    """Matches every schedule tag (D, W4, SD2 ...) to the nearest wall opening of the right width
-    and builds its 3D parts. Returns dict of mesh lists + placement counts."""
-    out = {"walls": [], "frames": [], "glass": [], "doors": [], "placed": 0, "tagged": 0}
+    """Matches every schedule tag (D, W4, SD2 ...) to a wall opening and builds its 3D parts.
+    Pass 1: nearest gap of the schedule width. Pass 2: a wider gap close by (drawn openings often
+    include jambs / fins). Pass 3: a window / ventilator tag drawn ON a wall with no gap -> the
+    opening is cut into that wall (out["cuts"]: polygons to remove from the wall solid).
+    Returns dict of mesh lists + placement counts."""
+    out = {"walls": [], "frames": [], "glass": [], "doors": [], "placed": 0, "tagged": 0, "cuts": [], "cut_placed": 0}
     if not openings:
         return out
     gaps = find_wall_gaps(walls_union)
     out["gaps"] = gaps
-    # Windows / sliders must look OUT: a 3 m sight line square to the opening, on at least one
-    # side, leaves the slab (façade, service slab, shaft) without hitting a wall.
-    if footprint is not None and not footprint.is_empty:
+    sides = footprint is not None and not footprint.is_empty
+    if sides:
         from shapely.prepared import prep
         fp_p, w_p = prep(footprint.buffer(0.01)), prep(walls_union.buffer(-0.005))
         for g in gaps:
-            (cx, cy), (ux, uy), t = g["c"], g["u"], g["t"]
-            vx, vy = -uy, ux
-            ext = False
-            for sgn in (1, -1):
-                sx, sy = cx + sgn * vx * (t / 2 + 0.02), cy + sgn * vy * (t / 2 + 0.02)
-                ex_, ey_ = cx + sgn * vx * 3.0, cy + sgn * vy * 3.0
-                ray = LineString([(sx, sy), (ex_, ey_)])
-                if not w_p.intersects(ray) and not fp_p.contains(ray):
-                    ext = True
-            g["external"] = ext
-            # a doorway needs open floor on BOTH sides (0.6 m clear, inside the slab)
-            clear = True
-            for sgn in (1, -1):
-                sx, sy = cx + sgn * vx * (t / 2 + 0.02), cy + sgn * vy * (t / 2 + 0.02)
-                ray = LineString([(sx, sy), (cx + sgn * vx * (t / 2 + 0.6), cy + sgn * vy * (t / 2 + 0.6))])
-                if w_p.intersects(ray):
-                    clear = False
-            g["door_ok"] = clear
-    taken = set()
-    WALL, FRAME, GLASS, WOOD = [242, 238, 230, 255], [45, 55, 68, 255], [14, 165, 233, 120], [139, 90, 43, 255]
+            _gap_sides(g, fp_p, w_p)
     jobs = []
     for code, o in openings.items():
         if o.get("kind") == "lift":
             continue
         for tx, ty in o.get("tags_m", []):
             jobs.append((o, tx, ty))
-    out["unplaced"] = []
     out["tagged"] = len(jobs)
-    # match tags to gaps: nearest gap of compatible width, closest pairs first
-    pairs = []
+
+    def fits_side(o, g):
+        if o["kind"] in ("door", "fire"):
+            return g.get("door_ok") is not False
+        if o["kind"] == "slider":                    # sliders open to balconies: outward view OR walk-through
+            return g.get("external") is not False or g.get("door_ok") is True
+        return g.get("external") is not False
+
+    taken, done = set(), set()
+
+    def match(slack_door, slack_win, max_d):
+        pairs = []
+        for k, (o, tx, ty) in enumerate(jobs):
+            if k in done:
+                continue
+            slack = slack_door if o["kind"] in ("door", "fire") else slack_win
+            for g_i, g in enumerate(gaps):
+                if g_i in taken or not fits_side(o, g):
+                    continue
+                if not (0.75 * o["w"] <= g["w"] <= o["w"] + slack) or g["t"] < 0.04:
+                    continue
+                d = math.hypot(g["c"][0] - tx, g["c"][1] - ty)
+                if d <= max_d:
+                    pairs.append((d + 1.5 * abs(g["w"] - o["w"]), k, g_i))
+        for _, k, g_i in sorted(pairs):
+            if k in done or g_i in taken:
+                continue
+            done.add(k)
+            taken.add(g_i)
+            o, g = jobs[k][0], gaps[g_i]
+            out["placed"] += 1
+            out.setdefault("matches", []).append((o["kind"], (jobs[k][1], jobs[k][2]), g["poly"]))
+            _build_opening(out, o, g, wall_height)
+
+    # schedule sizes are frame sizes; the drawn opening is often larger -> generous upward
+    match(0.35, 0.7, 4.0)
+    match(0.7, 1.3, 2.5)
+    # pass 3: tags sitting on a wall with no opening drawn -> cut the opening into the wall
+    used = unary_union([gaps[i]["poly"] for i in taken]) if taken else Polygon()
     for k, (o, tx, ty) in enumerate(jobs):
-        for g_i, g in enumerate(gaps):
-            # schedule sizes are frame sizes; the opening drawn in the wall is often larger
-            # (fins, jambs, frame allowances) -> generous upward, tighter downward
-            slack = 0.35 if o["kind"] in ("door", "fire") else 0.7
-            if o["kind"] in ("window", "slider") and g.get("external") is False:
-                continue
-            if o["kind"] in ("door", "fire") and g.get("door_ok") is False:
-                continue
-            if not (0.75 * o["w"] <= g["w"] <= o["w"] + slack) or g["t"] < 0.04:
-                continue
-            d = math.hypot(g["c"][0] - tx, g["c"][1] - ty)
-            if d <= 4.0:
-                # nearest opening whose size fits: every 10 cm of width mismatch costs 15 cm
-                pairs.append((d + 1.5 * abs(g["w"] - o["w"]), k, g_i))
-    done = set()
-    for d, k, g_i in sorted(pairs):
-        if k in done or g_i in taken:
+        if k in done or o["kind"] in ("door", "fire"):        # doors are always drawn as gaps
             continue
+        g = _wall_cut_at(walls_union, tx, ty, o["w"])
+        if g is None or (not used.is_empty and g["poly"].buffer(0.05).intersects(used)):
+            continue
+        if sides:
+            _gap_sides(g, fp_p, w_p)
+            if not g["external"] and not (o["kind"] == "slider" and g["door_ok"]):
+                continue
         done.add(k)
-        taken.add(g_i)
-        o, g = jobs[k][0], gaps[g_i]
+        used = used.union(g["poly"])
+        out["cuts"].append(g["poly"])
         out["placed"] += 1
-        out.setdefault("matches", []).append((o["kind"], (jobs[k][1], jobs[k][2]), g["poly"]))
-        (cx, cy), (ux, uy), w, t = g["c"], g["u"], g["w"], g["t"]
-        vx, vy = -uy, ux
-        rect = g["poly"]
-        kind = o["kind"]
-        if kind in ("door", "fire"):
-            head = min(o["h"], wall_height - 0.05)
-            out["walls"] += extrude_list([rect], head, wall_height, WALL)               # lintel / wall above door
-            # open leaf at 90°, hinged on one jamb, swung to the +v side
-            hx, hy = cx - ux * w / 2.0, cy - uy * w / 2.0
-            lw = w * 0.95
-            leaf = Polygon([(hx, hy), (hx + ux * 0.045, hy + uy * 0.045),
-                            (hx + ux * 0.045 + vx * lw, hy + uy * 0.045 + vy * lw), (hx + vx * lw, hy + vy * lw)])
-            out["doors"] += extrude_list([leaf], 0.0, min(head, 2.4), WOOD)
-            if kind == "fire":
-                out["frames"] += extrude_list([rect.difference(rect.buffer(-0.035, join_style=2))], 0.0, head, FRAME)
-        else:
-            head = min(max(o["h"], 2.1), wall_height - 0.05) if kind == "slider" or o["h"] >= 2.0 else 2.1
-            sill = max(0.0, head - o["h"])
-            if sill > 0.01:
-                out["walls"] += extrude_list([rect], 0.0, sill, WALL)                  # wall below the sill
-            out["walls"] += extrude_list([rect], head, wall_height, WALL)              # lintel above
-            def strip(c_u, half_u, half_v):
-                """rectangle centred at offset c_u along the wall, half sizes along u / v"""
-                px, py = cx + ux * c_u, cy + uy * c_u
-                return Polygon([(px - ux * half_u - vx * half_v, py - uy * half_u - vy * half_v),
-                                (px + ux * half_u - vx * half_v, py + uy * half_u - vy * half_v),
-                                (px + ux * half_u + vx * half_v, py + uy * half_u + vy * half_v),
-                                (px - ux * half_u + vx * half_v, py - uy * half_u + vy * half_v)])
-            fw = 0.04                                                                  # frame section
-            out["frames"] += extrude_list([strip(-w / 2 + fw / 2, fw / 2, 0.03), strip(w / 2 - fw / 2, fw / 2, 0.03)], sill, head, FRAME)   # jambs
-            out["frames"] += extrude_list([strip(0.0, w / 2, 0.03)], sill, sill + fw, FRAME)        # bottom rail
-            out["frames"] += extrude_list([strip(0.0, w / 2, 0.03)], head - fw, head, FRAME)        # top rail
-            out["glass"] += extrude_list([strip(0.0, w / 2 - fw, 0.01)], sill + fw, head - fw, GLASS)
-            n_mull = int(w // 1.2)                                                    # mullions every ~1.2 m
-            for m in range(1, n_mull + 1):
-                out["frames"] += extrude_list([strip(-w / 2 + w * m / (n_mull + 1), 0.02, 0.03)], sill + fw, head - fw, FRAME)
+        out["cut_placed"] += 1
+        out.setdefault("matches", []).append((o["kind"], (tx, ty), g["poly"]))
+        _build_opening(out, o, g, wall_height)
     out["unplaced"] = [(jobs[k][0]["kind"], (jobs[k][1], jobs[k][2])) for k in range(len(jobs)) if k not in done]
     return out
 
@@ -1397,6 +1479,9 @@ def build_3d_scene_from_geometry(
         try:
             op3d = place_openings_3d(walls_union, openings, wall_height, solid_footprint)
             header_meshes = op3d["walls"]
+            if op3d.get("cuts"):
+                wall_meshes = extrude_list(extract_polys(walls_union.difference(unary_union(op3d["cuts"]))),
+                                           0.0, wall_height, [242, 238, 230, 255])
         except Exception:
             op3d = {"placed": 0, "tagged": 0}
 
@@ -1483,6 +1568,7 @@ def build_3d_scene_from_geometry(
         "recess_removed_sqm": round(recess_area, 2),
         "rcc_marked_walls": len(rcc_marked),
         "openings_placed_3d": op3d.get("placed", 0),
+        "openings_cut_3d": op3d.get("cut_placed", 0),
         "openings_tagged": op3d.get("tagged", 0),
         "interiors": interiors,
         "void_cut_sqm": round(unary_union(void_cuts).area, 2) if void_cuts else 0.0,

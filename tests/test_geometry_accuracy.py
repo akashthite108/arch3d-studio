@@ -436,3 +436,23 @@ def test_rate_library_roundtrip(tmp_path, monkeypatch):
     assert c.post("/rates/library", json={"name": "../x<script>", "rates": {"RCC-01": 1}}).status_code == 400
     assert c.delete("/rates/library/Pune 2026").json()["status"] == "ok"
     assert c.get("/rates/library/Pune 2026").status_code == 404
+
+
+# ---------------- Phase 4: 3D extras ----------------
+def test_window_tag_on_a_solid_wall_is_cut_into_it():
+    from shapely.geometry import box
+    from engine import place_openings_3d
+    outer = box(0, 0, 6, 5)
+    walls = outer.difference(box(0.2, 0.2, 5.8, 4.8))
+    ops = {"W1": {"w": 1.5, "h": 1.2, "count": 1, "kind": "window", "tags_m": [(3.0, 0.1)]},
+           "D1": {"w": 0.9, "h": 2.1, "count": 1, "kind": "door", "tags_m": [(0.1, 2.5)]}}
+    out = place_openings_3d(walls, ops, 3.0, outer)
+    assert out["placed"] == 1 and out["cut_placed"] == 1          # window cut; doors are never cut
+    cut = out["cuts"][0]
+    minx, miny, maxx, maxy = cut.bounds
+    assert maxx - minx == pytest.approx(1.5, abs=0.01) and maxy - miny == pytest.approx(0.21, abs=0.02)
+    assert cut.centroid.x == pytest.approx(3.0, abs=0.05) and cut.centroid.y == pytest.approx(0.1, abs=0.02)
+    assert out["glass"] and out["frames"]
+    # a tag far from any wall is not placed
+    ops2 = {"W1": {"w": 1.5, "h": 1.2, "count": 1, "kind": "window", "tags_m": [(3.0, 2.5)]}}
+    assert place_openings_3d(walls, ops2, 3.0, outer)["placed"] == 0

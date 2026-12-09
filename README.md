@@ -56,6 +56,13 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 - **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
 - **Walkthrough**: click **Walkthrough** (studio and the shared client HTML). W A S D / arrow keys move, mouse looks, Shift runs, Esc exits. Eye height 1.6 m; walls block you (window sills too), doors don't. Needs a desktop browser with a mouse.
 
+
+### Walkthrough extras
+- **Ceiling + room lights** appear only while walking: a ceiling over every floor area, a light fitting in each labelled room and the six nearest lamps switched on as you move. Toggle with **C** / **L** on a PC, or the Ceiling / Lights buttons on a phone.
+- The walk starts facing the longest open view (not the nearest wall).
+- **Furniture styles**: Modern, Minimal (white), Warm wood, Classic (dark), Scandinavian — chosen next to Interiors ON/OFF; the client page opens in the same style and can switch too.
+- **More doors & windows placed**: a second, looser match for drawn openings wider than the schedule size, sliders accepted onto balconies, and window / ventilator tags drawn on a solid wall are cut into that wall (Oriana: 64 of 82 tags, was 41).
+
 ## Automatic interiors
 Every labelled room is furnished automatically (generated from the drawing — no downloaded models), and **Interiors: ON / OFF** shows or hides it in the studio and the client page:
 - Bedroom: bed (size by room width), bedside tables, wardrobe · Living: sofa, coffee table, rug, TV unit, plant · Dining: 4- or 6-seat table with chairs · Kitchen: L-counter with sink, hob, wall cabinets, fridge · Toilet: WC, basin with mirror, shower · Balcony: table, chairs, plants · Lobby: shoe cabinet · Study: desk · Utility: washing machine.

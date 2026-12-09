@@ -358,12 +358,14 @@ def rate_library_delete(name: str):
 
 
 @app.get("/share.html")
-def export_client_html(request: Request, wall_color: str = "#f5f1e8", floor_style: str = "oak", inline: int = 0):
+def export_client_html(request: Request, wall_color: str = "#f5f1e8", floor_style: str = "oak", inline: int = 0,
+                       furn_style: str = "modern"):
     S = session_for(request)
     if not S["bytes"]:
         return Response(content="Render a 3D model first.", status_code=404)
     safe_wall = wall_color if re.match(r"^#[0-9a-fA-F]{6}$", wall_color) else "#f5f1e8"
     safe_floor = floor_style if floor_style in ("oak", "tile", "marble") else "oak"
+    safe_furn = furn_style if furn_style in ("modern", "minimal", "warm", "classic", "scandi") else "modern"
     esc = lambda o: json.dumps(o).replace("</", "<\\/")      # safe inside <script>
     html = (WEB / "share_template.html").read_text(encoding="utf-8")
     html = (html.replace("__IMPORTMAP__", share_importmap())
@@ -371,6 +373,7 @@ def export_client_html(request: Request, wall_color: str = "#f5f1e8", floor_styl
                 .replace("__LABELS_JSON__", esc(S.get("labels", [])))
                 .replace("__INTERIORS_JSON__", esc((S.get("audit") or {}).get("interiors", [])))
                 .replace("__WALL_COLOR__", safe_wall)
-                .replace("__FLOOR_STYLE__", safe_floor))
+                .replace("__FLOOR_STYLE__", safe_floor)
+                .replace("__FURN_STYLE__", safe_furn))
     headers = {} if inline else {"Content-Disposition": 'attachment; filename="client_3d_view.html"'}
     return Response(content=html, media_type="text/html", headers=headers)

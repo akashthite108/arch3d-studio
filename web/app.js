@@ -510,23 +510,33 @@ import { buildInteriors } from './interiors.js';
   resize3D();
   window.addEventListener('resize', resize3D);
   let roomLabels = [];
-  let interiorsGroup = null, showInteriors = true;
+  let interiorsGroup = null, showInteriors = true, interiorItems = [];
+  const furnSel = document.getElementById('furnStyle');
+  try { const fsv = localStorage.getItem('arch3d_furn'); if (fsv) furnSel.value = fsv; } catch (e) {}
   function setInteriors(items) {
+    interiorItems = items || [];
     if (interiorsGroup) { scene.remove(interiorsGroup); }
-    interiorsGroup = buildInteriors(THREE, items || []);
+    interiorsGroup = buildInteriors(THREE, interiorItems, furnSel.value);
     interiorsGroup.visible = showInteriors;
     scene.add(interiorsGroup);
-    const b = document.getElementById('interiorsBtn');
-    b.style.display = (items && items.length) ? 'inline-block' : 'none';
+    const has = interiorItems.length > 0;
+    document.getElementById('interiorsBtn').style.display = has ? 'inline-block' : 'none';
+    furnSel.style.display = has && showInteriors ? 'inline-block' : 'none';
   }
+  furnSel.onchange = () => {
+    try { localStorage.setItem('arch3d_furn', furnSel.value); } catch (e) {}
+    setInteriors(interiorItems);
+    updateShareLink();
+  };
   document.getElementById('interiorsBtn').onclick = (e) => {
     showInteriors = !showInteriors;
     if (interiorsGroup) interiorsGroup.visible = showInteriors;
     e.target.innerText = showInteriors ? 'Interiors: ON' : 'Interiors: OFF';
     e.target.classList.toggle('active-tool', showInteriors);
+    furnSel.style.display = showInteriors && interiorItems.length ? 'inline-block' : 'none';
   };
   document.getElementById('interiorsBtn').style.display = 'none';
-  const walk = createWalkthrough({ THREE, PointerLockControls, camera, renderer, orbit: controls, labelGroup,
+  const walk = createWalkthrough({ THREE, PointerLockControls, camera, renderer, scene, orbit: controls, labelGroup,
     getModel: () => currentModel, getLabels: () => roomLabels, getInteriors: () => interiorsGroup });
   document.getElementById('walkBtn').onclick = () => { showTab('3d'); walk.start(); };
   window.__arch3d = { scene, camera, controls, walk };
@@ -620,7 +630,8 @@ import { buildInteriors } from './interiors.js';
   function updateShareLink() {
     const wc = encodeURIComponent(document.getElementById('wallColor').value);
     const fs = encodeURIComponent(document.getElementById('floorStyle').value);
-    document.getElementById('shareBtn').href = `/share.html?wall_color=${wc}&floor_style=${fs}`;
+    const fu = encodeURIComponent(document.getElementById('furnStyle').value);
+    document.getElementById('shareBtn').href = `/share.html?wall_color=${wc}&floor_style=${fs}&furn_style=${fu}`;
   }
 
   function applyRealisticMaterials() {
@@ -734,7 +745,8 @@ import { buildInteriors } from './interiors.js';
     openBtn.onclick = () => {
       const wc = encodeURIComponent(document.getElementById('wallColor').value);
       const fs = encodeURIComponent(document.getElementById('floorStyle').value);
-      window.open('/share.html?inline=1&wall_color=' + wc + '&floor_style=' + fs, '_blank');
+      const fu = encodeURIComponent(document.getElementById('furnStyle').value);
+      window.open('/share.html?inline=1&wall_color=' + wc + '&floor_style=' + fs + '&furn_style=' + fu, '_blank');
     };
     updateShareLink();
     renderBoqPanel(data.boq);

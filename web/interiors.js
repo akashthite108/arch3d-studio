@@ -1,13 +1,24 @@
 // ---------------- Automatic interiors (low-poly furniture from the server's room layouts) ----------------
-export function buildInteriors(THREE, items) {
+// Furniture styles: same pieces, different finishes.
+export const FURNITURE_STYLES = {
+  modern:  { label: 'Modern',          wood: 0x9a6b45, woodLight: 0xc8a27a, woodDark: 0x5b3a26, white: 0xf3f1ec, fabric: 0x6f86a6, fabric2: 0xb8a48c, linen: 0xf7f4ee, blanket: 0x8a5a6b, rug: 0xd9cbb0, rug2: 0x9c6b5a, granite: 0x2f3236 },
+  minimal: { label: 'Minimal (white)', wood: 0xd9d4cc, woodLight: 0xeeeae4, woodDark: 0x8a8f96, white: 0xffffff, fabric: 0xb9bcc0, fabric2: 0xe2e0dc, linen: 0xffffff, blanket: 0x9aa3ad, rug: 0xeceae6, rug2: 0xc9c6c0, granite: 0xe8e6e1 },
+  warm:    { label: 'Warm wood',       wood: 0xa8743f, woodLight: 0xd2a26b, woodDark: 0x6e4422, white: 0xf4ead8, fabric: 0xc0763e, fabric2: 0xe0c49a, linen: 0xfbf3e4, blanket: 0x7c8f4e, rug: 0xe6d2a8, rug2: 0xb36b3c, granite: 0x5a4636 },
+  classic: { label: 'Classic (dark)',  wood: 0x5a3720, woodLight: 0x7d5434, woodDark: 0x341f12, white: 0xf1e9dc, fabric: 0x7a2635, fabric2: 0xc8b18a, linen: 0xf6efe2, blanket: 0x2f4a3a, rug: 0xb59a6e, rug2: 0x6e2430, granite: 0x1f2225 },
+  scandi:  { label: 'Scandinavian',    wood: 0xd8b48a, woodLight: 0xead2b2, woodDark: 0xa98463, white: 0xfafafa, fabric: 0x9fb2a3, fabric2: 0xd7d2c8, linen: 0xffffff, blanket: 0xe2b8a8, rug: 0xf0ebe2, rug2: 0xb9c4bd, granite: 0xdcdcdc },
+};
+
+export function buildInteriors(THREE, items, style = 'modern') {
   const G = new THREE.Group(); G.name = 'Interiors';
+  const P = FURNITURE_STYLES[style] || FURNITURE_STYLES.modern;
+  G.userData.style = FURNITURE_STYLES[style] ? style : 'modern';
   const M = (c, o = {}) => new THREE.MeshStandardMaterial(Object.assign({ color: c, roughness: 0.75, metalness: 0.02 }, o));
   const mat = {
-    wood: M(0x9a6b45), woodLight: M(0xc8a27a), woodDark: M(0x5b3a26), white: M(0xf3f1ec, { roughness: 0.45 }),
-    fabric: M(0x6f86a6, { roughness: 0.95 }), fabric2: M(0xb8a48c, { roughness: 0.95 }), linen: M(0xf7f4ee, { roughness: 0.9 }),
-    blanket: M(0x8a5a6b, { roughness: 0.95 }), black: M(0x1c1f24, { roughness: 0.4 }), steel: M(0xb9c0c7, { metalness: 0.6, roughness: 0.3 }),
-    granite: M(0x2f3236, { roughness: 0.3 }), ceramic: M(0xffffff, { roughness: 0.2 }), glass: M(0xbfe6ff, { transparent: true, opacity: 0.25, roughness: 0.05 }),
-    terracotta: M(0xb5643c), leaf: M(0x3f7d3a, { roughness: 0.9 }), rug: M(0xd9cbb0, { roughness: 1 }), rug2: M(0x9c6b5a, { roughness: 1 }),
+    wood: M(P.wood), woodLight: M(P.woodLight), woodDark: M(P.woodDark), white: M(P.white, { roughness: 0.45 }),
+    fabric: M(P.fabric, { roughness: 0.95 }), fabric2: M(P.fabric2, { roughness: 0.95 }), linen: M(P.linen, { roughness: 0.9 }),
+    blanket: M(P.blanket, { roughness: 0.95 }), black: M(0x1c1f24, { roughness: 0.4 }), steel: M(0xb9c0c7, { metalness: 0.6, roughness: 0.3 }),
+    granite: M(P.granite, { roughness: 0.3 }), ceramic: M(0xffffff, { roughness: 0.2 }), glass: M(0xbfe6ff, { transparent: true, opacity: 0.25, roughness: 0.05 }),
+    terracotta: M(0xb5643c), leaf: M(0x3f7d3a, { roughness: 0.9 }), rug: M(P.rug, { roughness: 1 }), rug2: M(P.rug2, { roughness: 1 }),
     lamp: M(0xfff1c9, { emissive: 0x806a3a, emissiveIntensity: 0.4 }),
   };
   // group space: X = item width, Y = up, Z = back(+)/front(-) (item back is against the wall)

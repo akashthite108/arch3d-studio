@@ -44,6 +44,7 @@ import { buildInteriors } from './interiors.js';
     const s = boq.summary;
     const f = s.financials || {};
     const a = s.assumptions;
+    const st = s.structural || {};
     const fmtInr = (v) => '₹' + Math.round(v || 0).toLocaleString('en-IN');
 
     const rowsHtml = boq.items.filter(it => it.active !== false).map(it => `
@@ -78,13 +79,38 @@ import { buildInteriors } from './interiors.js';
           </div>
         </div>
         <div style="display:flex;gap:8px;">
-          <button id="recalcRatesBtn" style="width:auto;padding:8px 14px;background:#0284c7;">Recalculate Rates</button>
+          <button id="recalcRatesBtn" style="width:auto;padding:8px 14px;background:#0284c7;">Recalculate</button>
           <a href="/boq.xlsx" download="arch3d_industrial_boq.xlsx" style="background:#16a34a;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:600;font-size:13px;">Export Excel (.XLSX)</a>
           <a href="/boq-report.html" target="_blank" style="background:#d97706;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:600;font-size:13px;">Executive Report (PDF)</a>
           <a href="/boq.csv" download="arch3d_industrial_boq.csv" style="background:#7c3aed;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:600;font-size:13px;">CSV</a>
         </div>
       </div>
       ${checksHtml(s.checks, false)}
+      <div class="est-tools">
+        <div class="est-box">
+          <div class="est-h">Rate library <span>your saved rates per city / project</span></div>
+          <div class="est-row">
+            <select id="rateSetSel"><option value="">— saved rate sets —</option></select>
+            <button id="rateApplyBtn" type="button">Apply</button>
+            <button id="rateDelBtn" type="button" class="ghost">Delete</button>
+          </div>
+          <div class="est-row">
+            <input id="rateSetName" type="text" maxlength="60" placeholder="Name, e.g. Pune 2026 - Oriana" />
+            <button id="rateSaveBtn" type="button">Save current rates</button>
+          </div>
+          <div id="rateMsg" class="est-msg"></div>
+        </div>
+        <div class="est-box">
+          <div class="est-h">Structure from RCC drawings <span>per floor · leave 0 if not known</span></div>
+          <div class="est-grid">
+            <label>Columns (nos)<input id="stColN" type="number" min="0" step="1" value="${st.cols_n || 0}"></label>
+            <label>Column W × D (mm)<span class="pair"><input id="stColW" type="number" min="0" value="${Math.round((st.col_w || 0) * 1000)}"><input id="stColD" type="number" min="0" value="${Math.round((st.col_d || 0) * 1000)}"></span></label>
+            <label>Beams total length (m)<input id="stBeamL" type="number" min="0" step="0.1" value="${st.beam_len || 0}"></label>
+            <label>Beam W × D (mm)<span class="pair"><input id="stBeamW" type="number" min="0" value="${Math.round((st.beam_w || 0) * 1000)}"><input id="stBeamD" type="number" min="0" value="${Math.round((st.beam_d || 0) * 1000)}"></span></label>
+          </div>
+          <div class="est-msg">Beam depth is the full depth; only the part below the slab is added. Steel (180 / 150 kg per m³) and formwork are added to RCC-03 / RCC-04, and the 15% beam allowance drops to 5% (staircase only). Press <b>Recalculate</b>.</div>
+        </div>
+      </div>
       <div class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-lbl">Gross Slab Area (1 Flr)</div>
@@ -140,11 +166,62 @@ import { buildInteriors } from './interiors.js';
           include_provisional: document.getElementById('boqMode').value !== '0',
           single_unit: document.getElementById('boqMode').value === '2' || document.getElementById('boqMode').value === '3',
           use_labeled_carpet: document.getElementById('boqMode').value === '3',
+          structural: readStructural(),
         })
       });
       const d = await res.json();
       if (d.status === 'ok') renderBoqPanel(d.boq);
+      else alert(d.message || 'Recalculation failed');
     };
+    wireRateLibrary();
+  }
+
+  function readStructural() {
+    const v = (id) => Math.max(0, parseFloat(document.getElementById(id).value) || 0);
+    return { cols_n: Math.round(v('stColN')), col_w: v('stColW') / 1000, col_d: v('stColD') / 1000,
+             beam_len: v('stBeamL'), beam_w: v('stBeamW') / 1000, beam_d: v('stBeamD') / 1000 };
+  }
+
+  let rateNote = '';
+  async function wireRateLibrary() {
+    const sel = document.getElementById('rateSetSel'), msg = document.getElementById('rateMsg');
+    const say = (t, bad) => { msg.textContent = t; msg.style.color = bad ? '#f87171' : '#4ade80'; };
+    if (rateNote) { say(rateNote); rateNote = ''; }
+    const esc = (t) => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    async function refresh(pick) {
+      try {
+        const d = await (await fetch('/rates/library')).json();
+        sel.innerHTML = '<option value="">— saved rate sets —</option>' + d.sets.map(x =>
+          `<option value="${esc(x.name)}">${esc(x.name)} (${x.count} rates · ${esc(x.saved)})</option>`).join('');
+        if (pick) sel.value = pick;
+      } catch (e) { say('Could not load the rate library', true); }
+    }
+    document.getElementById('rateSaveBtn').onclick = async () => {
+      const name = document.getElementById('rateSetName').value.trim() || sel.value;
+      if (!name) return say('Type a name first', true);
+      const rates = {};
+      document.querySelectorAll('.rate-inp').forEach(el => { rates[el.dataset.code] = parseFloat(el.value) || 0; });
+      const r = await fetch('/rates/library', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, rates }) });
+      const d = await r.json();
+      if (d.status === 'ok') { say(`Saved “${name}” (${d.count} rates)`); refresh(name); } else say(d.message, true);
+    };
+    document.getElementById('rateApplyBtn').onclick = async () => {
+      if (!sel.value) return say('Pick a saved rate set', true);
+      const d = await (await fetch('/rates/library/' + encodeURIComponent(sel.value))).json();
+      if (!d.rates) return say(d.message || 'Not found', true);
+      let n = 0;
+      document.querySelectorAll('.rate-inp').forEach(el => { if (el.dataset.code in d.rates) { el.value = d.rates[el.dataset.code]; n++; } });
+      rateNote = `Applied ${n} rates from “${sel.value}”`;
+      await document.getElementById('recalcRatesBtn').onclick();
+    };
+    document.getElementById('rateDelBtn').onclick = async () => {
+      if (!sel.value) return say('Pick a saved rate set', true);
+      const name = sel.value;
+      if (!confirm(`Delete rate set “${name}”?`)) return;
+      const d = await (await fetch('/rates/library/' + encodeURIComponent(name), { method: 'DELETE' })).json();
+      if (d.status === 'ok') { say(`Deleted “${name}”`); refresh(); } else say(d.message, true);
+    };
+    refresh();
   }
 
   function makeWoodTexture() {

@@ -37,3 +37,6 @@ Thumbs.db
 *.log
 # Web app templates are source files (the rule above ignores generated HTML)
 !web/*.html
+
+# Saved rate library (your own rates; kept local)
+data/

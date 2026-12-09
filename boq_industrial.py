@@ -29,6 +29,8 @@ DEFAULT_RATES = {
     "RCC-03": 78000.0,   # Fe500D Reinforcement Steel (MT)
     "RCC-04": 520.0,     # Shuttering / Formwork (sq.m)
     "RCC-05": 11500.0,   # Drop Beams & Staircase Waist Slab Concrete+Steel Prov. (cu.m)
+    "RCC-06": 7600.0,    # RCC Columns M35 RMC (cu.m) — from structural drawings
+    "RCC-07": 7400.0,    # RCC Beams M30 RMC, below slab (cu.m) — from structural drawings
     "MSN-01": 1150.0,    # AAC Blockwork Partitions 150mm w/ adhesive (sq.m)
     "FLR-01": 1250.0,    # Main Vitrified Tile Flooring 600x1200 GVT (sq.m)
     "FLR-02": 980.0,     # Anti-Skid Toilet Flooring (sq.m)
@@ -188,12 +190,13 @@ def _centreline_length(geom) -> float:
     return total
 
 
-def _build_materials(q, masonry_vol_net, num_floors):
-    """Site material takeoff from the CURRENT procurement quantities (q: code -> procure qty)."""
+def _build_materials(q, masonry_vol_net, num_floors, openings=None):
+    """Site material takeoff from the CURRENT procurement quantities (q: code -> procure qty),
+    plus door / window items from the drawing's Schedule of Openings."""
     g = lambda c: float(q.get(c, 0.0) or 0.0)
     aac_vol_proc = round(masonry_vol_net * 1.05, 2)
     raw = [
-        ("Ready-Mix Concrete (M30/M35 RMC — Slab & Shear Walls)", "cu.m", round(g("RCC-01") + g("RCC-02"), 2)),
+        ("Ready-Mix Concrete (M30/M35 RMC — Slab, Walls, Columns, Beams)", "cu.m", round(g("RCC-01") + g("RCC-02") + g("RCC-06") + g("RCC-07"), 2)),
         ("Reinforcement Steel (Fe500D — Thumb-Rule)", "MT", g("RCC-03")),
         ("AAC Blocks (600×200×150mm equiv.)", "Nos", math.ceil(aac_vol_proc / 0.018) if aac_vol_proc > 0 else 0),
         ("AAC Block Jointing Adhesive (40kg Bags)", "Bags", math.ceil(g("MSN-01") / 12.0) if g("MSN-01") > 0 else 0),
@@ -206,6 +209,20 @@ def _build_materials(q, masonry_vol_net, num_floors):
         ("Interior Emulsion & Ceiling Paint (2 Coats)", "Liters", math.ceil((g("FIN-02") + g("FIN-03")) / 6.5)),
         ("Exterior Weathercoat Paint (2 Coats)", "Liters", math.ceil(g("FIN-04") / 5.5)),
     ]
+    # Doors & windows (from the opening schedule: exact sizes x tag counts)
+    ops = openings or {}
+    doors = sorted(((c, o) for c, o in ops.items() if o.get("kind") in ("door", "fire") and o.get("count")), key=lambda x: -x[1]["w"])
+    glazed = [(c, o) for c, o in ops.items() if o.get("kind") in ("window", "slider") and o.get("count")]
+    for c, o in doors:
+        typ = "Fire-rated door shutter" if o["kind"] == "fire" else ("Main door shutter" if o["w"] >= 1.0 else ("Flush door shutter" if o["w"] >= 0.8 else "WPC / FRP toilet door shutter"))
+        raw.append((f"{typ} {c} ({int(round(o['w'] * 1000))}×{int(round(o['h'] * 1000))} mm)", "Nos", int(o["count"])))
+    if doors:
+        raw.append(("Door frames (2 jambs + head)", "RMT", round(sum(o["count"] * (2 * o["h"] + o["w"]) for _, o in doors) * 1.05, 2)))
+        raw.append(("Door hardware sets (hinges, lock / latch, stopper)", "Sets", int(sum(o["count"] for _, o in doors))))
+    if glazed:
+        raw.append(("UPVC / aluminium window & slider frames (perimeter)", "RMT", round(sum(o["count"] * 2 * (o["w"] + o["h"]) for _, o in glazed) * 1.03, 2)))
+        raw.append(("Glass (toughened / clear, net of frames)", "sq.m", round(sum(o["count"] * o["w"] * o["h"] for _, o in glazed) * 0.88 * 1.05, 2)))
+        raw.append(("Window hardware sets (handles, rollers / hinges)", "Sets", int(sum(o["count"] for _, o in glazed))))
     return [{"material": m, "unit": u, "qty_1_flr": qq, "qty_total": round(qq * num_floors, 2)} for m, u, qq in raw]
 
 
@@ -459,7 +476,8 @@ def compute_industrial_boq(
             "amount_total": 0.0,
         })
 
-    materials = _build_materials({it["code"]: it["procure_qty"] for it in items}, masonry_vol_cum, num_floors)
+    materials = _build_materials({it["code"]: it["procure_qty"] for it in items}, masonry_vol_cum, num_floors,
+                                 {c: o for c, o in ops.items()})
 
     return recalculate_boq_totals(
         {
@@ -544,6 +562,54 @@ def _build_scope_notes(include_provisional: bool, single_unit: bool = False):
     return {"inclusions": inclusions, "exclusions": exclusions}
 
 
+STRUCT_STEEL_MT_PER_CUM = {"RCC-06": 0.180, "RCC-07": 0.150}   # thumb rules: columns, beams
+
+
+def _apply_structural(boq_data):
+    """Columns & beams typed in from the structural drawings (per floor) -> RCC-06 / RCC-07, plus their
+    steel (RCC-03) and formwork (RCC-04). With beams entered, RCC-05 drops to a 5 % staircase allowance."""
+    s, items = boq_data["summary"], boq_data["items"]
+    st = s.get("structural") or {}
+    a = s.get("assumptions", {}) or {}
+    clear_h = float(a.get("clear_height_m") or s.get("clear_height_m") or 2.85)
+    slab_t = float(a.get("slab_thickness_m") or s.get("slab_thickness_m") or 0.15)
+    g = lambda k: float(st.get(k, 0) or 0)
+    col_cum = g("cols_n") * g("col_w") * g("col_d") * clear_h
+    beam_drop = max(0.0, g("beam_d") - slab_t)
+    beam_cum = g("beam_len") * g("beam_w") * beam_drop
+    col_form = g("cols_n") * 2 * (g("col_w") + g("col_d")) * clear_h
+    beam_form = g("beam_len") * (2 * beam_drop + g("beam_w"))
+    for it in items:
+        it.setdefault("orig_base", it.get("base_net_qty", it["net_qty"]))
+    by = {it["code"]: it for it in items}
+    if col_cum > 0 or beam_cum > 0:
+        idx = next((i for i, it in enumerate(items) if it["code"] == "RCC-05"), 4) + 1
+        for code, desc in (("RCC-07", "RCC Beams below slab (M30 RMC) — from structural drawings"),
+                           ("RCC-06", "RCC Columns (M35 RMC) — from structural drawings")):
+            if code not in by:
+                it = {"code": code, "category": "Structure (RCC)", "item": desc, "basis": "Structural Input", "unit": "cu.m",
+                      "net_qty": 0.0, "base_net_qty": 0.0, "orig_base": 0.0, "wastage_pct": 3.0, "procure_qty": 0.0,
+                      "total_qty": 0.0, "rate": float(DEFAULT_RATES[code]), "is_provisional": False, "active": True,
+                      "amount_1_flr": 0.0, "amount_total": 0.0}
+                items.insert(idx, it)
+                by[code] = it
+    if "RCC-06" in by: by["RCC-06"]["base_net_qty"] = round(col_cum, 3)
+    if "RCC-07" in by: by["RCC-07"]["base_net_qty"] = round(beam_cum, 3)
+    if "RCC-03" in by:
+        by["RCC-03"]["base_net_qty"] = round(by["RCC-03"]["orig_base"] + col_cum * STRUCT_STEEL_MT_PER_CUM["RCC-06"]
+                                             + beam_cum * STRUCT_STEEL_MT_PER_CUM["RCC-07"], 3)
+    if "RCC-04" in by:
+        by["RCC-04"]["base_net_qty"] = round(by["RCC-04"]["orig_base"] + col_form + beam_form, 2)
+    if "RCC-05" in by:
+        r5 = by["RCC-05"]
+        if beam_cum > 0:
+            r5["base_net_qty"] = round(r5["orig_base"] / 3.0, 3)
+            r5["item"] = "Staircase Waist Slab & Landing Allowance (5% of slab, incl. steel)"
+        else:
+            r5["base_net_qty"] = r5["orig_base"]
+            r5["item"] = "Drop Beams & Staircase Waist Slab Allowance (15% of slab, incl. steel)"
+
+
 def recalculate_boq_totals(
     boq_data: dict,
     rates_override=None,
@@ -553,6 +619,7 @@ def recalculate_boq_totals(
     include_provisional=None,
     single_unit=None,
     use_labeled_carpet=None,
+    structural=None,
 ):
     s = boq_data["summary"]
     if num_floors is not None:
@@ -568,6 +635,15 @@ def recalculate_boq_totals(
     if use_labeled_carpet is not None:
         s["use_labeled_carpet"] = bool(use_labeled_carpet)
 
+    if structural is not None:
+        st = {}
+        for k in ("cols_n", "col_w", "col_d", "beam_len", "beam_w", "beam_d"):
+            v = float(structural.get(k) or 0.0)
+            if v < 0 or v > 1e5:
+                raise ValueError(f"{k} out of range")
+            st[k] = v
+        s["structural"] = st
+    _apply_structural(boq_data)
     n = s["num_floors"]
     cont_p = s["contingency_pct"]
     gst_p = s["gst_pct"]
@@ -596,6 +672,13 @@ def recalculate_boq_totals(
         s["scope"]["exclusions"] = s["scope"]["exclusions"] + [
             "RCC columns & beams: not shown in this architectural plan — take from the R.C.C. consultant's drawings (X-marked shear / lift-core walls ARE included in RCC-02)."
         ]
+
+    st_in = s.get("structural") or {}
+    if (st_in.get("cols_n", 0) and st_in.get("col_w", 0)) or (st_in.get("beam_len", 0) and st_in.get("beam_w", 0)):
+        s["scope"]["inclusions"] = s["scope"].get("inclusions", []) + [
+            "RCC columns / beams: quantities typed in from the structural drawings (RCC-06 / RCC-07), with their steel and formwork added to RCC-03 / RCC-04."
+        ]
+        s["scope"]["exclusions"] = [e for e in s["scope"]["exclusions"] if not e.startswith("RCC columns & beams")]
 
     trade_totals = {}
     direct_1 = 0.0
@@ -635,7 +718,8 @@ def recalculate_boq_totals(
 
     if "masonry_vol_net_cum" in s:
         boq_data["materials"] = _build_materials(
-            {it["code"]: it["procure_qty"] for it in boq_data["items"]}, s["masonry_vol_net_cum"], n
+            {it["code"]: it["procure_qty"] for it in boq_data["items"]}, s["masonry_vol_net_cum"], n,
+            s.get("openings_schedule"),
         )
     else:
         for mat in boq_data.get("materials", []):

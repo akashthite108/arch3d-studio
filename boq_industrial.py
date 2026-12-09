@@ -922,6 +922,15 @@ def boq_to_printable_html(boq_data: dict) -> str:
         f"<tr><td>{m['material']}</td><td>{m['unit']}</td><td class='n'>{m['qty_1_flr']:,.2f}</td><td class='n'><b>{m['qty_total']:,.2f}</b></td></tr>"
         for m in boq_data.get("materials", [])
     )
+    ch = s.get("checks") or {}
+    if ch.get("items"):
+        mark = {"ok": "&#10003;", "warn": "!", "fail": "&#10005;", "info": "i"}
+        colr = {"High": "#166534", "Medium": "#92400e", "Low": "#991b1b"}.get(ch.get("level"), "#334155")
+        li = "".join(f"<li><b>{mark.get(i['status'], '')}</b> {esc(i['msg'])}</li>" for i in ch["items"])
+        checks_html = (f"<div style='border:1px solid {colr};border-radius:6px;padding:8px 12px;margin-bottom:14px;font-size:11px;'>"
+                       f"<b style='color:{colr}'>TAKEOFF CONFIDENCE: {esc(str(ch.get('level')).upper())}</b><ul style='margin:4px 0 0 16px;padding:0;'>{li}</ul></div>")
+    else:
+        checks_html = ""
     inc_li = "".join(f"<li>{x}</li>" for x in s["scope"]["inclusions"])
     exc_li = "".join(f"<li>{x}</li>" for x in s["scope"]["exclusions"])
 
@@ -974,6 +983,7 @@ def boq_to_printable_html(boq_data: dict) -> str:
   <div class="kpi"><div class="l">Cost / sq.ft (Gross)</div><div class="v">{inr(f['cost_per_sqft_gross'])}</div><div class="sub">Incl. {s['contingency_pct']}% cont. &amp; {s['gst_pct']}% GST</div></div>
   <div class="kpi"><div class="l">Tower Total ({s['num_floors']} Flrs)</div><div class="v">{inr(f['grand_total_tower'])}</div><div class="sub">1 Flr: {inr(f['grand_total_1_flr'])}</div></div>
 </div>
+{checks_html}
 <div class="scope-grid">
   <div class="scope-box inc"><b>SCOPE &amp; INCLUSIONS</b><ul>{inc_li}</ul></div>
   <div class="scope-box exc"><b>COMMERCIAL EXCLUSIONS</b><ul>{exc_li}</ul></div>

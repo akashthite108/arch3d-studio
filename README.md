@@ -41,6 +41,12 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 - **Wall clean-up**: near-rectangular wall pieces become exact rectangles, jagged edges are straightened, and revision clouds / symbol line work thinner than 6 cm are removed — smoother 3D walls and true wall-face lengths.
 - **Flats / floor** is auto-detected from Kitchen/Living labels (falls back to 1), or set it in the sidebar.
 
+## Accuracy aids
+- **Takeoff confidence (High / Medium / Low)** after every render — in the sidebar, at the top of the BOQ and in the printable report. Checks: scale vs dimension text, walls 6–16 % of the slab, printed room sizes vs measured floor, number of room labels read, several separate plans on one sheet, plan size, doors/windows placed, legend vs walls found.
+- **Room-name abbreviations**: M.BED, MBR, BED-2, KIT, W.C., TOI, D/B, BALC, SIT-OUT, POOJA, UTIL … (single letters like D / T / K are ignored — they clash with door tags).
+- **Auto layer roles**: besides the colour list, each line style is judged by what it draws — thin filled wall strips or parallel line pairs 75–350 mm apart → Wall (marked "auto"); evenly spaced stripes (stairs) and hatching are not walls.
+- **DXF**: blocks (INSERT, nested, layer-0 inheritance), block attributes, ARC / CIRCLE / ELLIPSE / SPLINE, polyline bulges, old POLYLINE and solid HATCH on wall layers are read. Without a Schedule of Openings, DOOR / WIN / SLIDER blocks are counted with their real width.
+
 ## 3D viewer
 - **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
 - **Walkthrough**: click **Walkthrough** (studio and the shared client HTML). W A S D / arrow keys move, mouse looks, Shift runs, Esc exits. Eye height 1.6 m; walls block you (window sills too), doors don't. Needs a desktop browser with a mouse.

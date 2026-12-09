@@ -28,6 +28,17 @@ import { buildInteriors } from './interiors.js';
   tab3d.onclick = () => showTab('3d');
   tabBoq.onclick = () => showTab('boq');
 
+  function checksHtml(ch, compact) {
+    if (!ch || !ch.items) return '';
+    const col = { High: '#16a34a', Medium: '#d97706', Low: '#dc2626' }[ch.level] || '#64748b';
+    const ic = { ok: '✓', warn: '!', fail: '✕', info: 'i' };
+    const ccol = { ok: '#4ade80', warn: '#fbbf24', fail: '#f87171', info: '#93c5fd' };
+    const rows = ch.items.filter((i) => !compact || i.status !== 'ok').map((i) =>
+      `<div style="display:flex;gap:6px;margin:3px 0;"><b style="color:${ccol[i.status]};min-width:12px;text-align:center;">${ic[i.status]}</b><span>${i.msg}</span></div>`).join('');
+    return `<div style="border:1px solid ${col};border-radius:8px;padding:8px 10px;margin:8px 0;background:rgba(15,23,42,.6);font-size:12px;line-height:1.4;">
+      <div style="font-weight:700;color:${col};margin-bottom:4px;">Takeoff confidence: ${ch.level}${ch.level === 'High' ? '' : ' — review before use'}</div>${rows}</div>`;
+  }
+
   function renderBoqPanel(boq) {
     if (!boq || !boq.summary) return;
     const s = boq.summary;
@@ -73,6 +84,7 @@ import { buildInteriors } from './interiors.js';
           <a href="/boq.csv" download="arch3d_industrial_boq.csv" style="background:#7c3aed;color:#fff;padding:8px 14px;border-radius:6px;text-decoration:none;font-weight:600;font-size:13px;">CSV</a>
         </div>
       </div>
+      ${checksHtml(s.checks, false)}
       <div class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-lbl">Gross Slab Area (1 Flr)</div>
@@ -490,10 +502,13 @@ import { buildInteriors } from './interiors.js';
 
     const allLayers = data.info.layers;
     boxEl.innerHTML = '<b>Assign Layer Roles (Auto-Detected):</b><br/>' + allLayers.map(l => {
-      const role = defaultRole(l.layer, allLayers);
+      let role = defaultRole(l.layer, allLayers);
+      // colour list doesn't know this style, but its geometry looks like walls -> suggest Wall
+      const auto = role === 'ignore' && l.suggested === 'wall';
+      if (auto) role = 'wall';
       return `<div class="layer-row">
         <span class="layer-name" title="${l.layer}">
-          <span class="swatch" style="background:${l.color}"></span>${l.layer} (${l.count})
+          <span class="swatch" style="background:${l.color}"></span>${l.layer} (${l.count})${auto ? ' <b style="color:#4ade80" title="' + (l.suggest_reason || '') + '">auto</b>' : ''}
         </span>
         <select class="role-sel" data-layer="${l.layer}">
           <option value="ignore" ${role==='ignore'?'selected':''}>Ignore</option>
@@ -625,6 +640,7 @@ import { buildInteriors } from './interiors.js';
       Plan Size: <b>${a.width_m} m × ${a.depth_m} m × ${a.height_m} m</b><br/>
       Rooms Labeled: <b>${a.rooms_labeled}</b> | Scale: <b>1:${a.effective_scale_1_to}</b><br/>
       ${bs ? `Net Floor: <b>${bs.net_carpet_sqm} m²</b> (${bs.net_carpet_sqft} sq.ft)` : ''}
+      ${checksHtml(a.checks, true)}
       ${a.wall_structure_reason ? `<br/><span style="color:#93c5fd;">Walls: ${a.wall_structure_reason}</span>` : ''}
       ${(a.recess_removed_sqm || a.void_cut_sqm) ? `<br/><span style="color:#93c5fd;">Slab: −${a.recess_removed_sqm || 0} m² open façade recesses, −${a.void_cut_sqm || 0} m² shafts/ducts.</span>` : ''}
       ${a.rcc_marked_walls ? `<br/><span style="color:#93c5fd;">${a.rcc_marked_walls} X-marked shear / lift-core walls billed as RCC.</span>` : ''}

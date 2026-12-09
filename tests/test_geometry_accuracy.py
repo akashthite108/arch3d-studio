@@ -307,3 +307,72 @@ def test_auto_interiors_furnish_rooms_without_touching_walls(tmp_path):
         from shapely.affinity import translate
         fp = translate(fp, it["x"] + cx, it["y"] + cy)
         assert walls.intersection(fp).area < 0.01, it
+
+
+# ---------------- phase 2: names, confidence, layer roles, DXF blocks / arcs / hatch ----------------
+
+@pytest.mark.parametrize("text,name", [("M.BED", "Master Bedroom"), ("BED-2", "Bedroom"), ("W.C.", "Toilet"), ("TOI-1", "Toilet"),
+                                       ("D/B", "Dry Balcony"), ("KIT.", "Kitchen"), ("SIT-OUT", "Sitout"), ("POOJA", "Puja"),
+                                       ("D", None), ("T", None), ("FIRE LIFT 1", None), ("DUCT", None)])
+def test_room_name_abbreviations(text, name):
+    assert main.canonical_room_name(text) == name
+
+
+def test_quality_checks_grade_wrong_scale_low():
+    good = main.quality_checks({"detected_scale_1_to": 66.43, "scale_warning": "", "width_m": 37.7, "depth_m": 23.6},
+                               {"summary": {"gross_slab_sqm": 767, "net_carpet_sqm": 682, "wall_footprint_sqm": 85,
+                                            "parsed_cad_text_sqm": 452, "dims_matched": 60, "dims_total": 76}})
+    bad = main.quality_checks({"detected_scale_1_to": 66.43, "scale_warning": "Dimension text says 1:66.43, but 1:100 was used",
+                               "width_m": 56.9, "depth_m": 35.5},
+                              {"summary": {"gross_slab_sqm": 1700, "net_carpet_sqm": 1535, "wall_footprint_sqm": 165,
+                                           "parsed_cad_text_sqm": 452, "dims_matched": 60, "dims_total": 76}})
+    assert good["level"] == "High"
+    assert bad["level"] == "Low"
+
+
+def test_layer_role_suggestions_from_geometry():
+    doc = pymupdf.open()
+    pg = doc.new_page(width=842, height=595)
+    k = 72 / 25.4 / 100 * 1000
+    P = lambda x, y: (100 + x * k, 60 + (12 - y) * k)
+    def lines(segs, color):
+        sh = pg.new_shape()
+        for a, b in segs:
+            sh.draw_line(P(*a), P(*b))
+        sh.finish(color=color, width=0.5); sh.commit()
+    # double-line walls (unknown colour): 230 mm walls, 22 wall runs
+    walls = []
+    for i in range(11):
+        y = i * 1.0
+        walls += [((0, y), (6, y)), ((0, y + 0.23), (6, y + 0.23))]
+    lines(walls, (0.07, 0.2, 0.34))
+    # stair treads: 15 evenly spaced lines 0.28 m apart
+    lines([((8, j * 0.28), (9.2, j * 0.28)) for j in range(25)], (0.87, 0.43, 0.43))
+    # hatching: short 45-degree strokes
+    lines([((10 + j * 0.1, 0), (10.3 + j * 0.1, 0.3)) for j in range(40)], (0.5, 0.5, 0.5))
+    sug = main.suggest_layer_roles(pg, main.PT_TO_METERS * 100)
+    roles = sorted(v[0] for v in sug.values())
+    assert roles == ["hatch", "pattern", "wall"]       # walls, stair treads, hatching each recognised
+
+
+def test_dxf_blocks_arcs_and_hatch_walls(tmp_path):
+    """Walls inside a block (layer 0 inherits WALLS), a curved wall drawn as two ARCs, a solid-hatched
+    wall, and door blocks counted without a schedule."""
+    doc = ezdxf.new("R2018"); doc.header["$INSUNITS"] = 4
+    blk = doc.blocks.new("WALLSET")
+    for x1, y1, x2, y2 in [(0, 0, 10000, 230), (0, 7770, 10000, 8000), (0, 230, 230, 7770)]:
+        blk.add_lwpolyline([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], close=True, dxfattribs={"layer": "0"})
+    msp = doc.modelspace()
+    msp.add_blockref("WALLSET", (0, 0), dxfattribs={"layer": "WALLS"})
+    h = msp.add_hatch(dxfattribs={"layer": "WALLS"})                  # right wall as a solid hatch
+    h.paths.add_polyline_path([(9770, 230), (10000, 230), (10000, 7770), (9770, 7770)], is_closed=True)
+    msp.add_arc((5000, 4000), radius=1500, start_angle=0, end_angle=180, dxfattribs={"layer": "WALLS"})   # curved wall faces
+    msp.add_arc((5000, 4000), radius=1615, start_angle=0, end_angle=180, dxfattribs={"layer": "WALLS"})
+    door = doc.blocks.new("DOOR-900")
+    door.add_line((0, 0), (900, 0)); door.add_arc((0, 0), 900, 0, 90)
+    msp.add_blockref("DOOR-900", (3000, 230)); msp.add_blockref("DOOR-900", (6000, 230))
+    p = tmp_path / "blocks.dxf"; doc.saveas(p)
+    audit, s, _ = _boq(main.parse_dxf_to_3d(p.read_bytes(), 3.0, 0.04, 0.045, 1.5, "DXF | WALLS", "", "", ""))
+    assert (audit["width_m"], audit["depth_m"]) == (10.0, 8.0)                   # block walls + hatch wall found
+    assert s["gross_slab_sqm"] == pytest.approx(80.0, abs=0.3)
+    assert audit["doors_detected"] == 2                                          # DOOR-900 blocks counted

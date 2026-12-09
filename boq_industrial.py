@@ -540,7 +540,7 @@ def _build_scope_notes(include_provisional: bool, single_unit: bool = False):
         }
     if include_provisional:
         inclusions = [
-            "Typical-floor RCC slab, shear walls, columns, shuttering & thumb-rule Fe500D rebar.",
+            "Typical-floor RCC slab, RCC walls shown in the plan, shuttering & thumb-rule Fe500D rebar (columns only when entered from the structural drawings).",
             "AAC blockwork partitions, vitrified/anti-skid flooring, dado, skirting, waterproofing, plaster & painting (CAD Measured).",
             "Provisional allowances for drop beams/staircases, doors, windows, balcony railings, granite frames, kitchen otta, MEP & lifts.",
         ]
@@ -551,7 +551,7 @@ def _build_scope_notes(include_provisional: bool, single_unit: bool = False):
         ]
     else:
         inclusions = [
-            "Typical-floor RCC slab, shear walls, columns, shuttering & thumb-rule Fe500D rebar.",
+            "Typical-floor RCC slab, RCC walls shown in the plan, shuttering & thumb-rule Fe500D rebar (columns only when entered from the structural drawings).",
             "AAC blockwork partitions, vitrified/anti-skid flooring, toilet dado, skirting, wet-area waterproofing, internal/external plaster & paint.",
         ]
         exclusions = [

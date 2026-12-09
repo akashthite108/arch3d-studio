@@ -7,7 +7,7 @@ __pycache__/
 *$py.class
 *.egg-info/
 dist/
-build/
+/build/
 
 # Generated 3D models, BOQ exports & test layouts
 *.glb
@@ -40,3 +40,5 @@ Thumbs.db
 
 # Saved rate library (your own rates; kept local)
 data/
+# Bundled Three.js (offline 3D) must be committed
+!web/vendor/three/build/

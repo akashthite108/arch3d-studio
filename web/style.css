@@ -17,8 +17,8 @@ body { margin: 0; font-family: 'Segoe UI', system-ui, sans-serif; background: #0
   .tab.active { color: #38bdf8; border-bottom-color: #38bdf8; background: #0f172a; }
   .view-tools { display: flex; gap: 6px; }
   .view-tools button { width: auto; padding: 5px 10px; font-size: 11px; background: #334155; }
-  #view2d, #view3d, #viewBoq { flex: 1; position: relative; overflow: auto; }
-  #view2d, #viewBoq { display: none; background: #0b1120; padding: 16px; }
+  #view2d, #view3d, #viewBoq, #viewBld { flex: 1; position: relative; overflow: auto; }
+  #view2d, #viewBoq, #viewBld { display: none; background: #0b1120; padding: 16px; }
   #view2d { text-align: center; }
   #calCanvas { cursor: crosshair; border: 1px solid #334155; max-width: 100%; }
   #calBar { background: #1e293b; padding: 8px 12px; border-radius: 6px; margin-bottom: 8px; display: inline-flex; gap: 10px; align-items: center; font-size: 12px; }
@@ -106,3 +106,27 @@ html, body { -webkit-text-size-adjust: 100%; }
 .est-grid .pair input { min-width:0; flex:1; }
 .est-msg { font-size:11px; color:#94a3b8; margin-top:6px; line-height:1.4; }
 @media (max-width: 760px) { .est-grid { grid-template-columns:1fr; } }
+
+/* Building estimate tab */
+#viewBld { -webkit-overflow-scrolling: touch; color: #e2e8f0; }
+.bld-h { display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; margin-bottom:12px; }
+.bld-h h2 { margin:0 12px 0 0; font-size:18px; }
+.bld-h input, .bld-h select { width:auto; }
+.bld-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; margin:10px 0 14px; }
+.bld-kpi { background:#0f172a; border:1px solid #1e293b; border-radius:8px; padding:10px; }
+.bld-kpi b { display:block; font-size:18px; color:#f8fafc; margin-top:2px; }
+.bld-kpi span { font-size:11px; color:#94a3b8; }
+.bld-tbl { width:100%; border-collapse:collapse; font-size:12px; min-width:760px; }
+.bld-tbl th { background:#1e293b; text-align:left; padding:6px; position:sticky; top:0; }
+.bld-tbl td { border-bottom:1px solid #1e293b; padding:5px 6px; vertical-align:top; }
+.bld-tbl tr.prov td { background:rgba(251,146,60,.08); }
+.bld-tbl input.fl { width:58px; padding:3px 5px; }
+.bld-tbl .num { text-align:right; white-space:nowrap; }
+.bld-badge { font-size:10px; padding:1px 6px; border-radius:9px; background:#334155; white-space:nowrap; }
+.bld-badge.measured { background:#14532d; color:#bbf7d0; } .bld-badge.provisional, .bld-badge.approx { background:#7c2d12; color:#fed7aa; } .bld-badge.allowance { background:#4c1d95; color:#ddd6fe; }
+.bld-forms { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; margin-top:16px; }
+.bld-forms .est-box label { display:flex; flex-direction:column; font-size:11px; color:#94a3b8; gap:3px; }
+.bld-forms .g2 { display:grid; grid-template-columns:1fr 1fr; gap:6px 10px; margin-bottom:8px; }
+.bld-forms button { width:auto; padding:7px 14px; font-size:12px; }
+.bld-msg { font-size:12px; min-height:16px; margin:6px 0; }
+@media (max-width:760px) { .bld-forms .g2 { grid-template-columns:1fr; } }

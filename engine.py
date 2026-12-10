@@ -227,6 +227,108 @@ def is_sheet_border_or_titleblock(rect, page_w: float, page_h: float, d=None) ->
     return False
 
 
+def find_sheet_frame(page, drawings=None):
+    """Sheet frame of a plot whose page is larger than the sheet (e.g. an A1 sheet printed on a
+    portrait letter page: the frame spans the full page width but not its height, so the
+    'covers most of the page' tests miss it). Returns (frame_rect, title_block_x0) or None.
+    Lines that run from frame edge to frame edge (title-block dividers) and everything right of
+    a full-height divider in the last 20% of the frame (the title block) are not plan content."""
+    pw, ph = page.rect.width, page.rect.height
+    best = None
+    for d in drawings if drawings is not None else page.get_drawings():
+        r = d.get("rect")
+        if r is None or d.get("fill") is not None:
+            continue
+        if (r.width > pw * 0.85 or r.height > ph * 0.85) and r.width * r.height > pw * ph * 0.25:
+            if len(d.get("items", [])) <= 5 and (best is None or r.width * r.height > best.width * best.height):
+                best = r
+    if best is None:
+        return None
+    tb_x0 = None
+    for d in drawings if drawings is not None else page.get_drawings():
+        r = d.get("rect")
+        if r is None or r.width > 2 or r.height < best.height * 0.9:
+            continue
+        if best.x0 + best.width * 0.8 < r.x0 < best.x1 - 2:
+            tb_x0 = r.x0 if tb_x0 is None else min(tb_x0, r.x0)
+    return best, tb_x0
+
+
+_ORD = r"(\d{1,2})\s*(?:ST|ND|RD|TH)\.?"
+_LEVEL_WORDS = {"BASEMENT": "parking", "PARKING": "parking", "PODIUM": "parking", "STILT": "parking",
+                "TERRACE": "terrace", "RECREATION": "amenity", "CLUB": "amenity", "REFUGE": "refuge"}
+
+
+def read_plan_title(text: str):
+    """Reads which floors a plan is drawn for, from its title, e.g.
+    '2ND,3RD,4TH,5TH,8TH ... FLOOR PLAN' -> [2, 3, 4, 5, 8 ...]; '2ND TO 25TH FLOOR PLAN' -> 2..25;
+    'BASEMENT 1 FLOOR PLAN' -> level 'parking'. Returns {floors, count, title, level} or None."""
+    up = " ".join(text.upper().split())
+    best = None
+    pat = re.compile(r"((?:\d{1,2}\s*(?:ST|ND|RD|TH)\b\.?\s*(?:,|&|AND|TO|-|–)?\s*)*)"
+                     r"((?:[A-Z0-9]+\s+){0,2}?)(?:FLOOR\s+)?(?:FLOOR|FLR|FL)\.?\s*PLAN\b")
+    for m in pat.finditer(up):
+        ords, words = m.group(1), m.group(2) or ""
+        floors = []
+        rng = re.search(_ORD + r"\s*(?:TO|-|–)\s*" + _ORD, ords)
+        if rng:
+            a, b = int(rng.group(1)), int(rng.group(2))
+            if 0 < a <= b <= 99:
+                floors = list(range(a, b + 1))
+        if not floors:
+            floors = sorted(set(int(n) for n in re.findall(_ORD, ords) if 0 < int(n) <= 99))
+        level = next((v for k, v in _LEVEL_WORDS.items() if k in words), None)
+        if level is None and "GROUND" in words:
+            level = "parking"
+        if level is None and "TYPICAL" in words:
+            level = "typical"
+        if not floors and level is None:
+            continue
+        title = (ords + words).strip() + " FLOOR PLAN"
+        cand = {"floors": floors, "count": len(floors), "title": " ".join(title.split()), "level": level}
+        if best is None or cand["count"] > best["count"]:
+            best = cand
+    return best
+
+
+def _attach_plan_kind(result, title):
+    audit, boq = result[1], result[3]
+    s = boq["summary"]
+    kind = classify_plan(title, float(s.get("gross_slab_sqm", 0) or 0), int(s.get("detected_flats", s.get("flats_per_floor", 1)) or 1), result[2])
+    audit["plan_title"] = title
+    audit["plan_type"] = kind
+    s["plan_title"] = title
+    s["plan_type"] = kind
+
+
+def classify_plan(title_info, gross_sqm: float, flats: int, labels) -> str:
+    """'parking' | 'flat' | 'floor' — which kind of plan this is, to pick a sensible BOQ mode."""
+    if title_info and title_info.get("level") == "parking":
+        return "parking"
+    names = " ".join(str(l.get("name", "")) for l in (labels or [])).upper()
+    if names.count("PARKING") + names.count("CAR") >= 6:
+        return "parking"
+    if flats <= 1 and 0 < gross_sqm < 260:
+        return "flat"
+    return "floor"
+
+
+def is_frame_junk(d, frame) -> bool:
+    if not frame:
+        return False
+    fr, tb_x0 = frame
+    r = d.get("rect")
+    if r is None:
+        return False
+    if abs(r.x0 - fr.x0) < 2 and abs(r.y0 - fr.y0) < 2 and abs(r.x1 - fr.x1) < 2 and abs(r.y1 - fr.y1) < 2:
+        return True
+    if (r.width < 2 and r.height > fr.height * 0.9) or (r.height < 2 and r.width > fr.width * 0.9):
+        return True                                   # edge-to-edge divider line
+    if tb_x0 is not None and r.x0 >= tb_x0 - 1:
+        return True                                   # inside the title block
+    return False
+
+
 # Text that marks a real slab cut-out (shaft / duct / void). Only enclosed regions carrying
 # one of these labels are removed from the slab; unlabelled rooms are never cut.
 VOID_KEYWORDS = ("DUCT", "SHAFT", "OTS", "CUT OUT", "CUTOUT", "CUT-OUT", "VOID", "OPEN TO SKY")
@@ -618,6 +720,7 @@ def inspect_pdf(file_bytes: bytes):
         "wall_structure_reason": ws_reason,
         "detected_scale": det_scale,
         "detected_scale_n": det_n,
+        "plan_title": read_plan_title(page.get_text()),
         "total_paths": len(drawings),
         "page_w_pt": float(page.rect.width),
         "page_h_pt": float(page.rect.height),
@@ -1224,6 +1327,16 @@ def quality_checks(audit: dict, boq: dict) -> dict:
     if audit.get("wall_structure") == "marked" and not audit.get("rcc_marked_walls"):
         add("info", "Legend says walls are non-structural and no X-marked shear walls were found — RCC walls billed as 0.")
 
+    pt = audit.get("plan_title") or {}
+    if pt.get("count", 0) > 1:
+        fl = pt["floors"]
+        add("info", f"Drawing title: this plan is for {pt['count']} floors ({', '.join(str(x) for x in fl[:16])}) — use Typical Floors = {pt['count']}.")
+    elif pt.get("count") == 1:
+        add("info", f"Drawing title: floor {pt['floors'][0]} only.")
+    if audit.get("plan_type") == "parking":
+        add("warn", "This is a parking / basement / podium level — apartment items (flooring, doors, kitchen, plumbing) don't apply. Add it as a Parking level in the Building tab.")
+    elif audit.get("plan_type") == "flat":
+        add("info", "Looks like a single flat plan — 'Single Flat' estimate mode suits it (no lift / lobby share).")
     fails = sum(1 for i in items if i["status"] == "fail")
     warns = sum(1 for i in items if i["status"] == "warn")
     level = "Low" if fails else ("Medium" if warns >= 2 else ("High" if warns == 0 else "Medium"))
@@ -1630,8 +1743,10 @@ def parse_pdf_to_3d(
     rcc_polygons, masonry_lines, window_lines, door_leaf_lines = [], [], [], []
     toilet_floors, wash_floors, sitout_floors = [], [], []
 
-    for d in page.get_drawings():
-        if is_sheet_border_or_titleblock(d.get("rect"), page_w, page_h, d):
+    all_drawings = page.get_drawings()
+    frame = find_sheet_frame(page, all_drawings)
+    for d in all_drawings:
+        if is_sheet_border_or_titleblock(d.get("rect"), page_w, page_h, d) or is_frame_junk(d, frame):
             continue
 
         key, col = pdf_style_key(d)
@@ -1782,6 +1897,7 @@ def parse_pdf_to_3d(
     result[1]["wall_structure_reason"] = ws_reason
     result[1]["detected_scale_1_to"] = det_scale
     result[1]["scale_warning"] = scale_warning
+    _attach_plan_kind(result, read_plan_title(page.get_text()))
     result[1]["checks"] = quality_checks(result[1], result[3])
     result[3]["summary"]["checks"] = result[1]["checks"]
     return result
@@ -2015,6 +2131,7 @@ def parse_dxf_to_3d(
             rcc_min_thick=rcc_min_thick,
             structure_note=dxf_reason,
         )
+        _attach_plan_kind(result, read_plan_title(" ".join(all_text)))
         result[1]["checks"] = quality_checks(result[1], result[3])
         result[3]["summary"]["checks"] = result[1]["checks"]
         return result

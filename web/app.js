@@ -12,10 +12,14 @@ import { buildInteriors } from './interiors.js';
   const viewBoq = document.getElementById('viewBoq');
   const measureHud = document.getElementById('measureHud');
 
+  const tabBld = document.getElementById('tabBld'), viewBld = document.getElementById('viewBld');
   function showTab(mode) {
-    [tab2d, tab3d, tabBoq].forEach(t => t.classList.remove('active'));
-    [view2d, view3d, viewBoq].forEach(v => v.style.display = 'none');
-    if (mode === '2d') {
+    [tab2d, tab3d, tabBoq, tabBld].forEach(t => t.classList.remove('active'));
+    [view2d, view3d, viewBoq, viewBld].forEach(v => v.style.display = 'none');
+    if (mode === 'bld') {
+      tabBld.classList.add('active'); viewBld.style.display = 'block';
+      if (window.arch3dBuilding) window.arch3dBuilding.open();
+    } else if (mode === '2d') {
       tab2d.classList.add('active'); view2d.style.display = 'block';
     } else if (mode === 'boq') {
       tabBoq.classList.add('active'); viewBoq.style.display = 'block';
@@ -27,6 +31,7 @@ import { buildInteriors } from './interiors.js';
   tab2d.onclick = () => showTab('2d');
   tab3d.onclick = () => showTab('3d');
   tabBoq.onclick = () => showTab('boq');
+  tabBld.onclick = () => showTab('bld');
 
   function checksHtml(ch, compact) {
     if (!ch || !ch.items) return '';
@@ -39,7 +44,24 @@ import { buildInteriors } from './interiors.js';
       <div style="font-weight:700;color:${col};margin-bottom:4px;">Takeoff confidence: ${ch.level}${ch.level === 'High' ? '' : ' — review before use'}</div>${rows}</div>`;
   }
 
+  let lastPlanType = 'floor';
+  window.recalcBOQ = () => { const b = document.getElementById('recalcRatesBtn'); if (b) b.click(); };
+  function applyPlanTitle(pt) {
+    const note = document.getElementById('floorsNote');
+    if (!pt) { note.textContent = ''; return; }
+    if (pt.count > 1) {
+      document.getElementById('numFloors').value = pt.count;
+      note.innerHTML = `Read from title: <b>${pt.count} floors</b> (${pt.floors.join(', ')})`;
+    } else if (pt.count === 1) {
+      document.getElementById('numFloors').value = 1;
+      note.innerHTML = `Read from title: floor ${pt.floors[0]}`;
+    } else if (pt.level === 'parking') {
+      note.innerHTML = 'Parking level — add it in the <b>Building</b> tab';
+    } else note.textContent = '';
+  }
+  let currentBoq = null, pendingItemNames = null;
   function renderBoqPanel(boq) {
+    currentBoq = boq;
     if (!boq || !boq.summary) return;
     const s = boq.summary;
     const f = s.financials || {};
@@ -88,7 +110,7 @@ import { buildInteriors } from './interiors.js';
       ${checksHtml(s.checks, false)}
       <div class="est-tools">
         <div class="est-box">
-          <div class="est-h">Rate library <span>your saved rates per city / project</span></div>
+          <div class="est-h">Rate &amp; spec library <span>rates + item wording per city / project (★ = built-in)</span></div>
           <div class="est-row">
             <select id="rateSetSel"><option value="">— saved rate sets —</option></select>
             <button id="rateApplyBtn" type="button">Apply</button>
@@ -167,9 +189,11 @@ import { buildInteriors } from './interiors.js';
           single_unit: document.getElementById('boqMode').value === '2' || document.getElementById('boqMode').value === '3',
           use_labeled_carpet: document.getElementById('boqMode').value === '3',
           structural: readStructural(),
+          item_names: pendingItemNames || undefined,
         })
       });
       const d = await res.json();
+      pendingItemNames = null;
       if (d.status === 'ok') renderBoqPanel(d.boq);
       else alert(d.message || 'Recalculation failed');
     };
@@ -192,7 +216,7 @@ import { buildInteriors } from './interiors.js';
       try {
         const d = await (await fetch('/rates/library')).json();
         sel.innerHTML = '<option value="">— saved rate sets —</option>' + d.sets.map(x =>
-          `<option value="${esc(x.name)}">${esc(x.name)} (${x.count} rates · ${esc(x.saved)})</option>`).join('');
+          `<option value="${esc(x.name)}">${x.builtin ? '★ ' : ''}${esc(x.name)} (${x.count} rates${x.spec ? ' + spec wording' : ''} · ${esc(x.saved)})</option>`).join('');
         if (pick) sel.value = pick;
       } catch (e) { say('Could not load the rate library', true); }
     }
@@ -201,7 +225,9 @@ import { buildInteriors } from './interiors.js';
       if (!name) return say('Type a name first', true);
       const rates = {};
       document.querySelectorAll('.rate-inp').forEach(el => { rates[el.dataset.code] = parseFloat(el.value) || 0; });
-      const r = await fetch('/rates/library', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, rates }) });
+      const items = {};
+      ((currentBoq && currentBoq.items) || []).forEach(it => { items[it.code] = it.item; });
+      const r = await fetch('/rates/library', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, rates, items }) });
       const d = await r.json();
       if (d.status === 'ok') { say(`Saved “${name}” (${d.count} rates)`); refresh(name); } else say(d.message, true);
     };
@@ -211,7 +237,8 @@ import { buildInteriors } from './interiors.js';
       if (!d.rates) return say(d.message || 'Not found', true);
       let n = 0;
       document.querySelectorAll('.rate-inp').forEach(el => { if (el.dataset.code in d.rates) { el.value = d.rates[el.dataset.code]; n++; } });
-      rateNote = `Applied ${n} rates from “${sel.value}”`;
+      pendingItemNames = (d.items && Object.keys(d.items).length) ? d.items : null;
+      rateNote = `Applied ${n} rates${pendingItemNames ? ' + spec wording' : ''} from “${sel.value}”`;
       await document.getElementById('recalcRatesBtn').onclick();
     };
     document.getElementById('rateDelBtn').onclick = async () => {
@@ -619,6 +646,7 @@ import { buildInteriors } from './interiors.js';
         document.getElementById('pdfScale').value = '100';
         document.getElementById('calStatus').innerHTML = '<span style="color:#fbbf24;">Could not read scale from dimensions — assumed 1:100. Verify with the 2D calibrator.</span>';
       }
+      applyPlanTitle(data.info.plan_title);
       pdfImg.onload = () => { showTab('2d'); drawCanvas(); };
       pdfImg.src = '/preview.png?t=' + Date.now();
     } else {
@@ -723,6 +751,13 @@ import { buildInteriors } from './interiors.js';
 
     const a = data.audit;
     const bs = data.boq ? data.boq.summary : null;
+    lastPlanType = a.plan_type || 'floor';
+    window.arch3dLastPlan = { type: lastPlanType, title: a.plan_title || null, gross: bs ? bs.gross_slab_sqm : 0,
+                              flats: bs ? (bs.flats_per_floor || 1) : 1, floors: parseInt(document.getElementById('numFloors').value) || 1 };
+    if (a.plan_type === 'flat' && document.getElementById('boqMode').value === '1') {
+      document.getElementById('boqMode').value = '2';      // single flat: no lift / lobby share
+      setTimeout(() => window.recalcBOQ(), 0);
+    }
     document.getElementById('audit').innerHTML = `
       <b>3D Build &amp; BOQ Complete</b><br/>
       Plan Size: <b>${a.width_m} m × ${a.depth_m} m × ${a.height_m} m</b><br/>

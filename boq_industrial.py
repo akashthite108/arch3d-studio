@@ -61,6 +61,31 @@ DEFAULT_RATES = {
 }
 
 
+# Built-in specification profiles: item wording + sample rates that follow a signed spec.
+# Users save their own profiles (rates and wording) in the rate library.
+BUILTIN_PROFILES = {
+    "Oriana World — signed spec 18.09.2026 (Aluform)": {
+        "rates": {"FLR-02": 1250, "FLR-05": 1300, "FIN-02": 200, "FIN-04": 650, "DRW-01": 32000, "DRW-02": 13500,
+                  "DRW-03": 10500, "DRW-04": 5800, "DRW-05": 4200, "KIT-01": 48000, "RCC-04": 520, "RCC-03": 78000},
+        "items": {
+            "FLR-02": "Toilet Flooring — 600×1200 Matt Anti-Skid Vitrified",
+            "FLR-05": "Toilet Wall Dado — 600×1200 Vitrified up to lintel",
+            "FIN-02": "Internal Wall: 1 Primer + 2 Putty + 2 coats OBD Acrylic (Dulux/Asian)",
+            "FIN-04": "External Plaster + Texture Finish",
+            "DRW-01": "Main Door — 40mm Laminated Ply Flush, 2-hr Fire Rated, Laminated Wood Frame + Hardware",
+            "DRW-02": "Bedroom Door — 35mm Laminated Flush, Moulded Ply Frame, Cylindrical Lock",
+            "DRW-03": "Toilet Door — 32mm Laminated Flush, Full-Body Tile + Marine Ply Frame",
+            "DRW-04": "UPVC Windows (3-track bed / 2-track kitchen), Al. Louvre Ventilators, UPVC Sliding Doors",
+            "DRW-05": "Balcony / Terrace MS Railing 1200mm high",
+            "KIT-01": "Kitchen Platform — Full-Body Vitrified 800×2400 + Sink & Hardware",
+            "RCC-04": "Formwork — Aluform system (slab soffit + RCC wall faces)",
+            "RCC-03": "Reinforcement Steel Fe500/Fe415 (95 kg/m³ slab, 140 kg/m³ walls) — thumb rule",
+        },
+        "note": "Sample rates set to the signed Technical Specification — confirm with vendors.",
+    },
+}
+
+
 def _extract_polys(geom):
     if geom is None or geom.is_empty:
         return []
@@ -620,6 +645,7 @@ def recalculate_boq_totals(
     single_unit=None,
     use_labeled_carpet=None,
     structural=None,
+    item_names=None,
 ):
     s = boq_data["summary"]
     if num_floors is not None:
@@ -680,6 +706,11 @@ def recalculate_boq_totals(
         ]
         s["scope"]["exclusions"] = [e for e in s["scope"]["exclusions"] if not e.startswith("RCC columns & beams")]
 
+    if item_names:
+        for it in boq_data["items"]:
+            nm = item_names.get(it["code"])
+            if isinstance(nm, str) and 3 <= len(nm.strip()) <= 200:
+                it["item"] = nm.strip()
     trade_totals = {}
     direct_1 = 0.0
     for it in boq_data["items"]:
@@ -689,8 +720,8 @@ def recalculate_boq_totals(
         if is_single:
             if it["code"] in ("DRW-01", "KIT-01", "MEP-02"):
                 it["net_qty"] = 1.0
-            elif it["code"] in ("FIN-04", "DRW-04"):
-                it["net_qty"] = round(base_q * 0.50, 2)
+            elif it["code"] == "FIN-04" or (it["code"] == "DRW-04" and not s.get("openings_schedule")):
+                it["net_qty"] = round(base_q * 0.50, 2)   # schedule-counted windows are exact: not halved
             elif use_lbl and it["code"] == "FIN-03":
                 it["net_qty"] = round(eff_net_sqm, 2)
             elif use_lbl and it["code"] == "FLR-01":

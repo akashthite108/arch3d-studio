@@ -52,6 +52,22 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 - **Structure from RCC drawings** — type columns (count, W × D) and total beam length (W × D) per floor. Adds RCC-06 Columns and RCC-07 Beams (only the part below the slab), their steel (180 / 150 kg per m³) and formwork; the 15 % provisional beam allowance drops to 5 % (staircase only).
 - **Door & window materials** — from the drawing's Schedule of Openings: shutters by type and size, door frame running metres, hardware sets, window/slider frame running metres and glass area.
 
+## Building estimate (whole building from several plans)
+Open the **Building Estimate** tab:
+1. Render a plan (e.g. the typical floor), set your rates / spec set in the BOQ tab, then **Add the current plan** with the number of floors it is used on. The floor count is pre-filled from the drawing title (e.g. "2ND,3RD,4TH … 25TH FLOOR PLAN" → 14).
+2. Repeat for every plan (1st floor, refuge floors …). Tick **provisional** for a stand-in while a plan is pending; per-flat items can use the true flat count.
+3. **Add parking levels** (area per level, slabs, height, columns, shear-wall cross-section), **Add foundation** (footing area + concrete volume) and **lump-sum allowances** for parts still without drawings.
+4. **Save** the building (kept on the studio PC under `data/buildings/`) and **Export Excel** — one sheet per part plus a Summary, all with live formulas.
+
+## Plan types
+- **Floor plan** (several flats): the normal mode; floors read from the title.
+- **Single flat plan**: detected automatically (one flat, < 260 m²) and switched to *Single Flat* mode — no lift / lobby share; windows from the schedule are not halved.
+- **Parking / basement / podium plan**: detected from the title; the checks tell you to add it as a parking level in the Building tab.
+- Small prints (A1 sheet printed on A4 / letter): the sheet frame and title block are ignored automatically.
+
+## Rate & spec library
+Saved sets now keep **item wording** as well as rates, so a project's signed specification (tile sizes, paint system, door types …) is applied in one click. A built-in profile (★) follows the Oriana World signed specification of 18.09.2026.
+
 ## 3D viewer
 - **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
 - **Walkthrough**: click **Walkthrough** (studio and the shared client HTML). W A S D / arrow keys move, mouse looks, Shift runs, Esc exits. Eye height 1.6 m; walls block you (window sills too), doors don't. Needs a desktop browser with a mouse.

@@ -23,9 +23,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from boq_industrial import boq_to_csv_bytes as ind_boq_csv
-from boq_industrial import boq_to_printable_html, boq_to_xlsx_bytes, recalculate_boq_totals
+from boq_industrial import BUILTIN_PROFILES, boq_to_printable_html, boq_to_xlsx_bytes, recalculate_boq_totals
 from engine import *  # noqa: F401,F403  (engine API re-exported: parse_pdf_to_3d, inspect_pdf, ...)
 from engine import inspect_dxf, inspect_pdf, parse_dxf_to_3d, parse_pdf_to_3d
+import building as bld
 
 WEB = Path(__file__).resolve().parent / "web"
 app = FastAPI(title="Arch3D Exact Studio v2.1 + BOQ")
@@ -280,6 +281,7 @@ def recalc_boq(request: Request, payload: dict = Body(...)):
             single_unit=payload.get("single_unit"),
             use_labeled_carpet=payload.get("use_labeled_carpet"),
             structural=payload.get("structural"),
+            item_names=payload.get("item_names") if isinstance(payload.get("item_names"), dict) else None,
         )
     except (TypeError, ValueError, AttributeError) as e:
         return JSONResponse({"status": "error", "message": f"Invalid value: {e}"}, status_code=400)
@@ -312,15 +314,22 @@ def _save_rate_lib(d: dict):
 @app.get("/rates/library")
 def rate_library_list():
     lib = _load_rate_lib()
-    return {"sets": [{"name": k, "count": len(v.get("rates", {})), "saved": v.get("saved", "")} for k, v in sorted(lib.items())]}
+    sets = [{"name": k, "count": len(v.get("rates", {})), "saved": "built-in", "builtin": True, "spec": True}
+            for k, v in BUILTIN_PROFILES.items()]
+    sets += [{"name": k, "count": len(v.get("rates", {})), "saved": v.get("saved", ""), "spec": bool(v.get("items"))}
+             for k, v in sorted(lib.items())]
+    return {"sets": sets}
 
 
 @app.get("/rates/library/{name}")
 def rate_library_get(name: str):
+    if name in BUILTIN_PROFILES:
+        b = BUILTIN_PROFILES[name]
+        return {"name": name, "rates": b["rates"], "items": b.get("items", {}), "saved": "built-in", "builtin": True}
     v = _load_rate_lib().get(name)
     if not v:
         return JSONResponse({"status": "error", "message": "No such rate set."}, status_code=404)
-    return {"name": name, "rates": v.get("rates", {}), "saved": v.get("saved", "")}
+    return {"name": name, "rates": v.get("rates", {}), "items": v.get("items", {}), "saved": v.get("saved", "")}
 
 
 @app.post("/rates/library")
@@ -338,23 +347,173 @@ def rate_library_save(payload: dict = Body(...)):
             rates[str(code)] = v
     if not rates:
         return JSONResponse({"status": "error", "message": "No valid rates to save."}, status_code=400)
+    if name in BUILTIN_PROFILES:
+        return JSONResponse({"status": "error", "message": "That name is a built-in profile — use another name."}, status_code=400)
+    items = {}
+    for code, txt in (payload.get("items") or {}).items():
+        if _RATE_CODE.match(str(code)) and isinstance(txt, str) and 3 <= len(txt.strip()) <= 200:
+            items[str(code)] = txt.strip()
     with _rate_lock:
         lib = _load_rate_lib()
         if name not in lib and len(lib) >= 200:
             return JSONResponse({"status": "error", "message": "Library full (200 sets)."}, status_code=400)
-        lib[name] = {"rates": rates, "saved": time.strftime("%Y-%m-%d %H:%M")}
+        lib[name] = {"rates": rates, "items": items, "saved": time.strftime("%Y-%m-%d %H:%M")}
         _save_rate_lib(lib)
     return {"status": "ok", "name": name, "count": len(rates)}
 
 
 @app.delete("/rates/library/{name}")
 def rate_library_delete(name: str):
+    if name in BUILTIN_PROFILES:
+        return JSONResponse({"status": "error", "message": "Built-in profiles can't be deleted."}, status_code=400)
     with _rate_lock:
         lib = _load_rate_lib()
         if lib.pop(name, None) is None:
             return JSONResponse({"status": "error", "message": "No such rate set."}, status_code=404)
         _save_rate_lib(lib)
     return {"status": "ok"}
+
+
+# ---------------- Building estimate: plans × floors + parking + foundation + allowances ----------------
+BUILDINGS_DIR = RATE_LIB.parent / "buildings"
+
+
+def _bld(S):
+    if not S.get("building"):
+        S["building"] = bld.new_building()
+    return S["building"]
+
+
+def _bld_reply(S, **extra):
+    return dict({"status": "ok", "building": bld.summarize(_bld(S))}, **extra)
+
+
+def _bad(e):
+    return JSONResponse({"status": "error", "message": str(e)}, status_code=400)
+
+
+@app.get("/building")
+def building_get(request: Request):
+    return _bld_reply(session_for(request))
+
+
+@app.post("/building/settings")
+def building_settings(request: Request, payload: dict = Body(...)):
+    S = session_for(request)
+    b = _bld(S)
+    try:
+        if "name" in payload:
+            b["name"] = bld._name(payload["name"], b["name"])
+        if "contingency_pct" in payload:
+            b["contingency_pct"] = bld._num(payload["contingency_pct"], 0, 50, "contingency")
+        if "gst_pct" in payload:
+            b["gst_pct"] = bld._num(payload["gst_pct"], 0, 50, "GST")
+    except ValueError as e:
+        return _bad(e)
+    return _bld_reply(S)
+
+
+@app.post("/building/add")
+def building_add(request: Request, payload: dict = Body(...)):
+    S = session_for(request)
+    kind = payload.get("kind")
+    try:
+        if kind == "plan":
+            if not S.get("boq"):
+                return _bad("Render a floor plan first, then add it.")
+            part = bld.plan_part(S["boq"], payload.get("name"), payload.get("floors", 1),
+                                 payload.get("flats_total"), bool(payload.get("provisional")))
+        elif kind == "parking":
+            part = bld.parking_part(payload)
+        elif kind == "foundation":
+            part = bld.foundation_part(payload)
+        elif kind == "allowance":
+            part = bld.allowance_part(payload)
+        else:
+            return _bad("Unknown part type.")
+    except ValueError as e:
+        return _bad(e)
+    b = _bld(S)
+    if len(b["parts"]) >= 60:
+        return _bad("A building can hold 60 parts.")
+    b["parts"].append(part)
+    return _bld_reply(S, added=part["id"])
+
+
+@app.post("/building/update")
+def building_update(request: Request, payload: dict = Body(...)):
+    S = session_for(request)
+    try:
+        bld.update_part(_bld(S), str(payload.get("id", "")), payload)
+    except KeyError:
+        return JSONResponse({"status": "error", "message": "No such part."}, status_code=404)
+    except ValueError as e:
+        return _bad(e)
+    return _bld_reply(S)
+
+
+@app.delete("/building/part/{pid}")
+def building_delete_part(pid: str, request: Request):
+    S = session_for(request)
+    b = _bld(S)
+    n = len(b["parts"])
+    b["parts"] = [p for p in b["parts"] if p["id"] != pid]
+    if len(b["parts"]) == n:
+        return JSONResponse({"status": "error", "message": "No such part."}, status_code=404)
+    return _bld_reply(S)
+
+
+@app.post("/building/new")
+def building_new(request: Request, payload: dict = Body(default={})):
+    S = session_for(request)
+    S["building"] = bld.new_building(payload.get("name") or "Building")
+    return _bld_reply(S)
+
+
+@app.get("/building/saved")
+def building_saved():
+    if not BUILDINGS_DIR.exists():
+        return {"names": []}
+    return {"names": sorted(p.stem for p in BUILDINGS_DIR.glob("*.json"))}
+
+
+@app.post("/building/save")
+def building_save(request: Request, payload: dict = Body(default={})):
+    S = session_for(request)
+    b = _bld(S)
+    name = str(payload.get("name") or b["name"]).strip()
+    if not bld.SAFE_NAME.match(name):
+        return _bad("Name: 1-60 letters, digits, spaces or . , ( ) & + -")
+    b["name"] = name
+    BUILDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = BUILDINGS_DIR / (name + ".tmp")
+    tmp.write_text(json.dumps(b, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, BUILDINGS_DIR / (name + ".json"))
+    return _bld_reply(S, saved=name)
+
+
+@app.post("/building/load")
+def building_load(request: Request, payload: dict = Body(...)):
+    S = session_for(request)
+    name = str(payload.get("name", ""))
+    f = BUILDINGS_DIR / (name + ".json")
+    if not bld.SAFE_NAME.match(name) or not f.exists():
+        return JSONResponse({"status": "error", "message": "No such saved building."}, status_code=404)
+    try:
+        b = json.loads(f.read_text(encoding="utf-8"))
+        assert isinstance(b, dict) and isinstance(b.get("parts"), list)
+    except (OSError, ValueError, AssertionError):
+        return _bad("Saved building file is damaged.")
+    S["building"] = b
+    return _bld_reply(S)
+
+
+@app.get("/building.xlsx")
+def building_xlsx(request: Request):
+    b = _bld(session_for(request))
+    fn = re.sub(r"[^\w .-]", "", b["name"]).strip().replace(" ", "_") or "Building"
+    return Response(content=bld.to_xlsx_bytes(b), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}_BOQ_Estimate.xlsx"'})
 
 
 @app.get("/share.html")

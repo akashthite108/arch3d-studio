@@ -306,7 +306,10 @@ def crop_to_dxf(doc, region, mm_per_unit=None, geom_region=None):
 def preview_png(doc, region=None, width=1600, max_entities=60000):
     """Fast line preview of the model space (or a region) -> (png bytes, transform dict) so the
     browser can turn a clicked rectangle back into drawing coordinates."""
-    from PIL import Image, ImageDraw
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:   # preview only; the estimate works without it
+        raise ValueError("Preview needs Pillow: pip install pillow")
     msp = doc.modelspace()
     segs = []
 

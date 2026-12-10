@@ -93,6 +93,8 @@ def parking_part(p):
     sw_area = _num(p.get("sw_area", 0), 0, 500, "shear wall cross-section")
     sw_perim = _num(p.get("sw_perim", 0), 0, 5000, "shear wall perimeter")
     R = dict(PARKING_RATES, **{k: _num(v, 0, 1e7, k) for k, v in (p.get("rates") or {}).items() if k in PARKING_RATES})
+    if area <= 0 and not (cols_n and col_w and col_d) and sw_area <= 0:
+        raise ValueError("Enter the area per level (m²), or the columns / shear walls, before adding parking.")
     col_cum = cols_n * col_w * col_d * height
     sw_cum = sw_area * height
     form_v = (cols_n * 2 * (col_w + col_d) + sw_perim) * height
@@ -122,6 +124,8 @@ def parking_part(p):
 
 def foundation_part(p):
     area = _num(p.get("footing_area", 0), 0, 100000, "footing area")
+    if area <= 0:
+        raise ValueError("Enter the footing / raft plan area (m²) before adding the foundation.")
     vol = p.get("concrete_cum")
     vol = _num(vol, 0, 200000, "concrete volume") if vol not in (None, "", 0, "0") else area * _num(p.get("avg_depth", 1.2), 0.2, 5, "depth")
     R = dict(FOUNDATION_RATES, **{k: _num(v, 0, 1e7, k) for k, v in (p.get("rates") or {}).items() if k in FOUNDATION_RATES})
@@ -140,6 +144,8 @@ def foundation_part(p):
 
 def allowance_part(p):
     amt = _num(p.get("amount", 0), 0, 1e11, "amount")
+    if amt <= 0:
+        raise ValueError("Enter the allowance amount (₹).")
     return {"id": uuid.uuid4().hex[:8], "kind": "allowance", "name": _name(p.get("name"), "Allowance"),
             "floors": 1, "status": "allowance", "gross_sqm": None, "flats_total": None,
             "note": str(p.get("note", ""))[:200] or "Lump-sum allowance (drawing pending)",

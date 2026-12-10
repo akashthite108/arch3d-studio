@@ -528,6 +528,9 @@ def test_building_combines_parts_and_exports_formulas():
     assert bld.summarize(b)["parts"][0]["floors"] == 12
     with pytest.raises(ValueError):
         bld.parking_part({"levels": 99})
+    for bad in (lambda: bld.parking_part({"levels": 1}), lambda: bld.foundation_part({}), lambda: bld.allowance_part({"name": "x"})):
+        with pytest.raises(ValueError):
+            bad()          # empty forms are refused instead of adding a ₹0 part
 
 
 def test_building_api_and_spec_profiles(tmp_path, monkeypatch):
@@ -559,3 +562,18 @@ def test_building_api_and_spec_profiles(tmp_path, monkeypatch):
     bq = _bq(); recalculate_boq_totals(bq, rates_override=prof["rates"], item_names=prof["items"])
     it = next(i for i in bq["items"] if i["code"] == "FIN-04")
     assert it["item"] == prof["items"]["FIN-04"] and it["rate"] == 650
+
+
+def test_material_list_follows_spec_wording():
+    from boq_industrial import recalculate_boq_totals, BUILTIN_PROFILES
+    b = _bq()
+    b["summary"]["openings_schedule"] = {"D3": {"w": 0.75, "h": 2.1, "count": 2, "kind": "door"}}
+    recalculate_boq_totals(b)
+    mats = " | ".join(m["material"] for m in b["materials"])
+    assert "300×300" in mats and "Emulsion" in mats and "WPC" in mats            # software defaults
+    P = next(iter(BUILTIN_PROFILES.values()))
+    recalculate_boq_totals(b, rates_override=P["rates"], item_names=P["items"])
+    mats = " | ".join(m["material"] for m in b["materials"])
+    assert "Toilet Floor Tiles 600×1200" in mats and "Wall Dado Tiles 600×1200" in mats
+    assert "OBD Acrylic" in mats and "Texture Finish" in mats and "Laminated flush toilet door" in mats
+    assert "300×300" not in mats and "Emulsion" not in mats and "WPC" not in mats

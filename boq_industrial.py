@@ -70,6 +70,8 @@ BUILTIN_PROFILES = {
         "items": {
             "FLR-02": "Toilet Flooring — 600×1200 Matt Anti-Skid Vitrified",
             "FLR-05": "Toilet Wall Dado — 600×1200 Vitrified up to lintel",
+            "FLR-03": "Living / Bedroom Balcony Flooring — 600×1200 (Pavit Nastril)",
+            "FLR-04": "Dry Balcony Flooring — 600×1200 Vitrified Matt (Eternity Mist)",
             "FIN-02": "Internal Wall: 1 Primer + 2 Putty + 2 coats OBD Acrylic (Dulux/Asian)",
             "FIN-04": "External Plaster + Texture Finish",
             "DRW-01": "Main Door — 40mm Laminated Ply Flush, 2-hr Fire Rated, Laminated Wood Frame + Hardware",
@@ -215,10 +217,34 @@ def _centreline_length(geom) -> float:
     return total
 
 
-def _build_materials(q, masonry_vol_net, num_floors, openings=None):
+_TILE = re.compile(r"(\d{3,4})\s*[x×X]\s*(\d{3,4})")
+
+
+def _tile_spec(name, default):
+    """(label, m² per box) from an item's wording, e.g. '600×1200' -> ('600×1200', 1.44)."""
+    m = _TILE.search(name or "")
+    if not m:
+        return default
+    a, b = int(m.group(1)), int(m.group(2))
+    per_box = {(300, 300): 0.90, (300, 600): 1.08, (600, 600): 1.44, (600, 1200): 1.44, (800, 1600): 2.56,
+               (800, 2400): 3.84, (400, 400): 0.96, (200, 1200): 1.44}.get((min(a, b), max(a, b)), round(a * b / 1e6 * 4, 2))
+    return f"{a}×{b}", per_box
+
+
+def _build_materials(q, masonry_vol_net, num_floors, openings=None, names=None):
     """Site material takeoff from the CURRENT procurement quantities (q: code -> procure qty),
-    plus door / window items from the drawing's Schedule of Openings."""
+    plus door / window items from the drawing's Schedule of Openings. Tile sizes, paint systems
+    and door types follow the item wording (names: code -> item text), so a spec profile
+    carries through to the material list."""
     g = lambda c: float(q.get(c, 0.0) or 0.0)
+    nm = lambda c: (names or {}).get(c, "") or ""
+    wet_lbl, wet_box = _tile_spec(nm("FLR-02"), ("300×300", 0.90))
+    dado_lbl, dado_box = _tile_spec(nm("FLR-05"), ("300×600", 1.08))
+    bal_lbl, bal_box = _tile_spec(nm("FLR-03"), ("300×300", 0.90))
+    wet_kind = "Matt Anti-Skid Vitrified" if "vitrified" in nm("FLR-02").lower() else "Anti-Skid"
+    int_paint = "OBD Acrylic" if "OBD" in nm("FIN-02").upper() else "Emulsion"
+    ext_paint = "Texture Finish" if "TEXTURE" in nm("FIN-04").upper() else "Weathercoat"
+    toilet_door = "Laminated flush toilet door shutter" if "LAMINATED" in nm("DRW-03").upper() else "WPC / FRP toilet door shutter"
     aac_vol_proc = round(masonry_vol_net * 1.05, 2)
     raw = [
         ("Ready-Mix Concrete (M30/M35 RMC — Slab, Walls, Columns, Beams)", "cu.m", round(g("RCC-01") + g("RCC-02") + g("RCC-06") + g("RCC-07"), 2)),
@@ -226,20 +252,21 @@ def _build_materials(q, masonry_vol_net, num_floors, openings=None):
         ("AAC Blocks (600×200×150mm equiv.)", "Nos", math.ceil(aac_vol_proc / 0.018) if aac_vol_proc > 0 else 0),
         ("AAC Block Jointing Adhesive (40kg Bags)", "Bags", math.ceil(g("MSN-01") / 12.0) if g("MSN-01") > 0 else 0),
         ("Vitrified Floor Tiles 600×1200 (Boxes @ 1.44 m²)", "Boxes", math.ceil(g("FLR-01") / 1.44)),
-        ("Anti-Skid Floor Tiles 300×300 (Boxes @ 0.90 m²)", "Boxes", math.ceil((g("FLR-02") + g("FLR-03") + g("FLR-04")) / 0.90)),
-        ("Wall Dado Tiles 300×600 (Boxes @ 1.08 m²)", "Boxes", math.ceil(g("FLR-05") / 1.08)),
+        (f"Toilet Floor Tiles {wet_lbl} {wet_kind} (Boxes @ {wet_box:.2f} m²)", "Boxes", math.ceil(g("FLR-02") / wet_box)),
+        (f"Balcony / Dry Balcony Anti-Skid Floor Tiles {bal_lbl} (Boxes @ {bal_box:.2f} m²)", "Boxes", math.ceil((g("FLR-03") + g("FLR-04")) / bal_box)),
+        (f"Wall Dado Tiles {dado_lbl} (Boxes @ {dado_box:.2f} m²)", "Boxes", math.ceil(g("FLR-05") / dado_box)),
         ("OPC/PPC Cement (50kg Bags — Ext Plaster & Bedding)", "Bags", math.ceil(g("FIN-04") * 0.18 + (g("FLR-01") + g("FLR-02") + g("FLR-03") + g("FLR-04")) * 0.22)),
         ("Gypsum Plaster (25kg Bags @ 2.2 m²/bag)", "Bags", math.ceil(g("FIN-01") / 2.2)),
         ("Wall Putty (40kg Bags @ 22 m²/bag)", "Bags", math.ceil((g("FIN-02") + g("FIN-03")) / 22.0)),
-        ("Interior Emulsion & Ceiling Paint (2 Coats)", "Liters", math.ceil((g("FIN-02") + g("FIN-03")) / 6.5)),
-        ("Exterior Weathercoat Paint (2 Coats)", "Liters", math.ceil(g("FIN-04") / 5.5)),
+        (f"Interior {int_paint} & Ceiling Paint (2 Coats)", "Liters", math.ceil((g("FIN-02") + g("FIN-03")) / 6.5)),
+        (f"Exterior {ext_paint} Paint (2 Coats)", "Liters", math.ceil(g("FIN-04") / 5.5)),
     ]
     # Doors & windows (from the opening schedule: exact sizes x tag counts)
     ops = openings or {}
     doors = sorted(((c, o) for c, o in ops.items() if o.get("kind") in ("door", "fire") and o.get("count")), key=lambda x: -x[1]["w"])
     glazed = [(c, o) for c, o in ops.items() if o.get("kind") in ("window", "slider") and o.get("count")]
     for c, o in doors:
-        typ = "Fire-rated door shutter" if o["kind"] == "fire" else ("Main door shutter" if o["w"] >= 1.0 else ("Flush door shutter" if o["w"] >= 0.8 else "WPC / FRP toilet door shutter"))
+        typ = "Fire-rated door shutter" if o["kind"] == "fire" else ("Main door shutter" if o["w"] >= 1.0 else ("Flush door shutter" if o["w"] >= 0.8 else toilet_door))
         raw.append((f"{typ} {c} ({int(round(o['w'] * 1000))}×{int(round(o['h'] * 1000))} mm)", "Nos", int(o["count"])))
     if doors:
         raw.append(("Door frames (2 jambs + head)", "RMT", round(sum(o["count"] * (2 * o["h"] + o["w"]) for _, o in doors) * 1.05, 2)))
@@ -750,7 +777,7 @@ def recalculate_boq_totals(
     if "masonry_vol_net_cum" in s:
         boq_data["materials"] = _build_materials(
             {it["code"]: it["procure_qty"] for it in boq_data["items"]}, s["masonry_vol_net_cum"], n,
-            s.get("openings_schedule"),
+            s.get("openings_schedule"), {it["code"]: it["item"] for it in boq_data["items"]},
         )
     else:
         for mat in boq_data.get("materials", []):

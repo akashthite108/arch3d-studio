@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Akash Thite. All rights reserved.
+# Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 """Regression tests: a 10.000 m x 8.000 m plan with 230 mm external walls and a
 115 mm partition must give exact slab, wall and façade quantities, however it is drafted.
 
@@ -688,3 +690,43 @@ def test_cad_scale_fallback_and_override():
     i3 = c.post("/cad/select", json={"mm_per_unit": 250}).json()["info"]
     assert i3["scale_source"] == "entered" and i3["mm_per_unit"] == 250 and i3["plan_id"] == base["id"]
     assert c.post("/cad/select", json={"mm_per_unit": -5}).status_code == 400
+
+
+def test_access_password_guard(monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(main, "ACCESS_PASSWORD", "s3cret-pass")
+    c = TestClient(main.app)
+    r = c.get("/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    assert c.get("/building").status_code == 401
+    assert c.post("/login", data={"password": "wrong"}).status_code == 401
+    r = c.post("/login", data={"password": "s3cret-pass"}, follow_redirects=False)
+    assert r.status_code == 303
+    assert c.get("/building").status_code == 200
+    assert c.get("/").headers.get("x-content-type-options") == "nosniff"
+    c2 = TestClient(main.app)
+    for _ in range(5):
+        c2.post("/login", data={"password": "nope"})
+    assert c2.post("/login", data={"password": "s3cret-pass"}).status_code == 429   # locked out
+
+
+def test_no_password_keeps_studio_open(monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(main, "ACCESS_PASSWORD", "")
+    assert TestClient(main.app).get("/building").status_code == 200
+
+
+def test_private_profiles_load_from_data_file(tmp_path, monkeypatch):
+    import json as _json
+    import boq_industrial as bi
+    f = tmp_path / "p.json"
+    f.write_text(_json.dumps({"Client X spec": {"rates": {"FLR-02": 1400}, "items": {"FLR-02": "Toilet floor X"}}}), encoding="utf-8")
+    monkeypatch.setenv("ARCH3D_PROFILES", str(f))
+    saved = dict(bi.BUILTIN_PROFILES)
+    try:
+        bi._load_private_profiles()
+        assert bi.BUILTIN_PROFILES["Client X spec"]["rates"]["FLR-02"] == 1400
+    finally:
+        bi.BUILTIN_PROFILES.clear(); bi.BUILTIN_PROFILES.update(saved)
+    src = open(bi.__file__, encoding="utf-8").read()
+    assert "Oriana" not in src                      # client specs are not in the code

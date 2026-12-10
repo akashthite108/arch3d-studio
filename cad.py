@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Akash Thite. All rights reserved.
+# Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 """CAD helpers: DWG -> DXF conversion, finding the plans inside a multi-sheet model space, the
 real drawing scale from dimension entities, a quick preview, and cropping one plan out to its
 own DXF in millimetres (what parse_dxf_to_3d reads).

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Akash Thite. All rights reserved.
+# Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 """Whole-building estimate: combine rendered floor plans (each × its number of floors), parking /
 basement / podium levels, the foundation and lump-sum allowances into one BOQ & cost estimate.
 

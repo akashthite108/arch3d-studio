@@ -1,5 +1,7 @@
 # Arch3D Exact Studio (v2.1 + BOQ)
 
+> **Proprietary & confidential.** Copyright © 2026 Akash Thite. All rights reserved. No use, copying or distribution without written permission — see [LICENSE](LICENSE).
+
 Deterministic vector PDF/DXF-to-3D architectural studio. Converts CAD-exported vector floor plans into exact-scale 3D models (`.glb`) with room dimension labels, a 3D tape measure, and an IS-1200 aligned Bill of Quantities with cost estimate (Excel / CSV / printable report) — using computational geometry instead of AI approximation.
 
 ## Stack
@@ -76,7 +78,7 @@ Architects often share only the **.dwg**, with every plan of the building drawn 
 - Small prints (A1 sheet printed on A4 / letter): the sheet frame and title block are ignored automatically.
 
 ## Rate & spec library
-Saved sets now keep **item wording** as well as rates, so a project's signed specification (tile sizes, paint system, door types …) is applied in one click. A built-in profile (★) follows the Oriana World signed specification of 18.09.2026.
+Saved sets now keep **item wording** as well as rates, so a project's signed specification (tile sizes, paint system, door types …) is applied in one click. A generic sample profile (★) ships with the code. Project / client profiles live in `data/private_profiles.json` on the studio PC — they are never committed, so client specifications and rates stay private.
 
 ## 3D viewer
 - **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
@@ -87,7 +89,7 @@ Saved sets now keep **item wording** as well as rates, so a project's signed spe
 - **Ceiling + room lights** appear only while walking: a ceiling over every floor area, a light fitting in each labelled room and the six nearest lamps switched on as you move. Toggle with **C** / **L** on a PC, or the Ceiling / Lights buttons on a phone.
 - The walk starts facing the longest open view (not the nearest wall).
 - **Furniture styles**: Modern, Minimal (white), Warm wood, Classic (dark), Scandinavian — chosen next to Interiors ON/OFF; the client page opens in the same style and can switch too.
-- **More doors & windows placed**: a second, looser match for drawn openings wider than the schedule size, sliders accepted onto balconies, and window / ventilator tags drawn on a solid wall are cut into that wall (Oriana: 64 of 82 tags, was 41).
+- **More doors & windows placed**: a second, looser match for drawn openings wider than the schedule size, sliders accepted onto balconies, and window / ventilator tags drawn on a solid wall are cut into that wall (test tower: 64 of 82 tags, was 41).
 
 ## Automatic interiors
 Every labelled room is furnished automatically (generated from the drawing — no downloaded models), and **Interiors: ON / OFF** shows or hides it in the studio and the client page:
@@ -101,3 +103,12 @@ pip install pytest
 pytest -q
 ```
 The regression suite checks a 10 m × 8 m plan, drawn several ways, gives exactly 80.00 m² gross slab, 8.82 m² walls and façade plaster on the outer face only.
+
+## Security & privacy
+- **Access password (recommended when using the phone / Wi-Fi link):** set it before starting the studio:
+  `set ARCH3D_PASSWORD=your-strong-password` then `uvicorn main:app --host 0.0.0.0 --port 8000`. Everyone opening the studio must then sign in; 5 wrong tries block that device for 5 minutes. Logins end when the studio restarts.
+- **Client data stays local:** drawings, saved buildings, rate sets and `data/private_profiles.json` are in `data/` (git-ignored). Drawings (`.pdf .dwg .dxf`), exports and archives are git-ignored too — never commit client files.
+- **No secrets in code:** keep passwords / keys in environment variables or a `.env` file (git-ignored).
+
+## Third-party components
+Python and JavaScript libraries keep their own licences (see `requirements.txt`, `tools/package.json`, `web/vendor`). Before selling or hosting the studio commercially, check in particular **PyMuPDF (AGPL-3.0 / commercial licence from Artifex)** and **libredwg-web (GPL-3.0)**; the ODA File Converter has its own terms.

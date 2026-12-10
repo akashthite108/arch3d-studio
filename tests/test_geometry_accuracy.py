@@ -429,7 +429,7 @@ def test_rate_library_roundtrip(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     monkeypatch.setattr(main, "RATE_LIB", tmp_path / "lib.json")
     c = TestClient(main.app)
-    assert c.get("/rates/library").json()["sets"] == []
+    assert [s for s in c.get("/rates/library").json()["sets"] if not s.get("builtin")] == []
     r = c.post("/rates/library", json={"name": "Pune 2026", "rates": {"RCC-01": 7000, "MSN-01": "6100", "bad": 5, "FIN-01": -3}})
     assert r.json() == {"status": "ok", "name": "Pune 2026", "count": 2}
     assert c.get("/rates/library/Pune 2026").json()["rates"] == {"RCC-01": 7000.0, "MSN-01": 6100.0}
@@ -456,3 +456,106 @@ def test_window_tag_on_a_solid_wall_is_cut_into_it():
     # a tag far from any wall is not placed
     ops2 = {"W1": {"w": 1.5, "h": 1.2, "count": 1, "kind": "window", "tags_m": [(3.0, 2.5)]}}
     assert place_openings_3d(walls, ops2, 3.0, outer)["placed"] == 0
+
+
+# ---------------- Building estimate, plan titles, frames, spec profiles ----------------
+@pytest.mark.parametrize("text,count,level", [
+    ("2ND,3RD,4TH,5TH,8TH,9TH,12TH,13TH,16TH,17TH,20TH,21TH,24TH,25TH. FLOOR FLOOR PLAN", 14, None),
+    ("2ND TO 12TH FLOOR PLAN", 11, None),
+    ("1ST & 2ND FLR. PLAN", 2, None),
+    ("BASEMENT 1 FLOOR PLAN", 0, "parking"),
+    ("PODIUM FLOOR PLAN", 0, "parking"),
+    ("TYPICAL FLOOR PLAN", 0, "typical"),
+])
+def test_plan_title_floors(text, count, level):
+    from engine import read_plan_title
+    r = read_plan_title("SOME NOTES 1500X3550 " + text + " 1700 BEDROOM")
+    assert r["count"] == count and r["level"] == level
+
+
+def test_sheet_frame_on_portrait_page_is_ignored():
+    """An A1 sheet printed on a portrait page: its frame spans the page width only, and the
+    title-block divider runs frame edge to frame edge. Neither may become a wall."""
+    import pymupdf
+    from engine import find_sheet_frame, is_frame_junk
+    doc = pymupdf.open(); pg = doc.new_page(width=612, height=792)
+    pg.draw_rect(pymupdf.Rect(0, 213, 612, 579), color=(0, 0, 0), width=0.72)
+    pg.draw_line((548, 213), (548, 579), color=(0, 0, 0), width=0.72)
+    pg.draw_rect(pymupdf.Rect(100, 300, 300, 400), color=(0, 0, 0), width=0.72)      # a room
+    pg.draw_line((560, 300), (600, 300), color=(1, 0, 0), width=0.72)                 # title-block line
+    pg = doc.load_page(0) if False else pg
+    dr = pg.get_drawings()
+    fr = find_sheet_frame(pg, dr)
+    assert fr is not None and abs(fr[1] - 548) < 1
+    junk = [is_frame_junk(d, fr) for d in dr]
+    rooms = [d for d, j in zip(dr, junk) if not j]
+    assert len(rooms) == 1 and abs(rooms[0]["rect"].width - 200) < 1
+
+
+def _bq():
+    from shapely.geometry import box
+    from boq_industrial import compute_industrial_boq
+    outer = box(0, 0, 10, 8)
+    return compute_industrial_boq(outer.difference(box(0.23, 0.23, 9.77, 7.77)), outer, floor_height=3.0, slab_thickness=0.15)
+
+
+def test_building_combines_parts_and_exports_formulas():
+    import io, building as bld
+    from openpyxl import load_workbook
+    b = bld.new_building("Test Tower")
+    boq = _bq()
+    one = boq["summary"]["financials"]["direct_cost_1_flr"]
+    b["parts"].append(bld.plan_part(boq, "Typical", 10))
+    b["parts"].append(bld.plan_part(boq, "Refuge (prov)", 2, flats_total=1, provisional=True))
+    b["parts"].append(bld.parking_part({"levels": 2, "area_sqm": 1000, "slabs": 2, "slab_thk": 0.2, "height_total": 6.6,
+                                        "cols_n": 10, "col_w": 0.45, "col_d": 0.9}))
+    b["parts"].append(bld.foundation_part({"footing_area": 500, "concrete_cum": 600}))
+    b["parts"].append(bld.allowance_part({"name": "Terrace", "amount": 1000000}))
+    s = bld.summarize(b)
+    rows = {r["name"]: r for r in s["parts"]}
+    assert rows["Typical"]["direct"] == pytest.approx(one * 10, rel=0.002)
+    assert rows["Refuge (prov)"]["status"] == "provisional" and rows["Refuge (prov)"]["direct"] < one * 2
+    prk = b["parts"][2]
+    col = next(l for l in prk["lines"] if l["code"] == "PRK-01")
+    assert col["qty"] == pytest.approx(10 * 0.45 * 0.9 * 6.6, abs=0.01)
+    assert rows["Terrace"]["direct"] == 1000000
+    assert s["totals"]["total"] == pytest.approx(s["totals"]["direct"] * 1.03 * 1.18, rel=1e-6)
+    assert 0 < s["totals"]["measured_pct"] < 100
+    wb = load_workbook(io.BytesIO(bld.to_xlsx_bytes(b)))
+    assert wb.sheetnames[0] == "Summary" and len(wb.sheetnames) == 6
+    assert str(wb["Summary"]["F7"].value).startswith("='Typical'!")
+    bld.update_part(b, b["parts"][0]["id"], {"floors": 12})
+    assert bld.summarize(b)["parts"][0]["floors"] == 12
+    with pytest.raises(ValueError):
+        bld.parking_part({"levels": 99})
+
+
+def test_building_api_and_spec_profiles(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(main, "RATE_LIB", tmp_path / "lib.json")
+    monkeypatch.setattr(main, "BUILDINGS_DIR", tmp_path / "buildings")
+    c = TestClient(main.app)
+    assert c.post("/building/add", json={"kind": "plan", "floors": 3}).status_code == 400   # nothing rendered yet
+    main.session_for.__globals__["_sessions"].clear()
+    r = c.get("/building"); assert r.json()["building"]["parts"] == []
+    sid = next(iter(main._sessions))
+    main._sessions[sid]["boq"] = _bq()
+    d = c.post("/building/add", json={"kind": "plan", "name": "Typ", "floors": 5}).json()
+    assert d["status"] == "ok" and d["building"]["parts"][0]["floors"] == 5
+    d = c.post("/building/add", json={"kind": "parking", "levels": 1, "area_sqm": 800}).json()
+    assert len(d["building"]["parts"]) == 2
+    assert c.post("/building/save", json={"name": "My Tower"}).json()["saved"] == "My Tower"
+    assert c.post("/building/new", json={}).json()["building"]["parts"] == []
+    assert len(c.post("/building/load", json={"name": "My Tower"}).json()["building"]["parts"]) == 2
+    assert c.get("/building.xlsx").headers["content-type"].startswith("application/vnd.openxml")
+    assert c.post("/building/save", json={"name": "../x"}).status_code == 400
+    # built-in spec profile: listed, readable, not deletable; item wording applied by recalc
+    sets = c.get("/rates/library").json()["sets"]
+    bi_name = next(s["name"] for s in sets if s.get("builtin"))
+    prof = c.get("/rates/library/" + bi_name).json()
+    assert prof["items"]["FLR-02"].startswith("Toilet Flooring")
+    assert c.delete("/rates/library/" + bi_name).status_code == 400
+    from boq_industrial import recalculate_boq_totals
+    bq = _bq(); recalculate_boq_totals(bq, rates_override=prof["rates"], item_names=prof["items"])
+    it = next(i for i in bq["items"] if i["code"] == "FIN-04")
+    assert it["item"] == prof["items"]["FIN-04"] and it["rate"] == 650

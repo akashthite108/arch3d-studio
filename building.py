@@ -80,6 +80,72 @@ def plan_part(boq, name, floors, flats_total=None, provisional=False):
         "lines": lines,
     }
 
+TERRACE_RATES = {
+    "TRC-01": 8200.0,   # RCC shear / lift walls at this level (M40, Aluform), per cu.m
+    "TRC-02": 78000.0,  # reinforcement, per MT
+    "TRC-03": 520.0,    # Aluform / formwork to walls and slab, per sq.m
+    "TRC-04": 6800.0,   # RCC slab M30, per cu.m
+    "TRC-05": 1100.0,   # 150 mm AAC block masonry for enclosed rooms, per sq.m
+    "TRC-06": 380.0,    # plaster (gypsum inside / sand-faced outside), per sq.m
+    "TRC-07": 1400.0,   # vitrified flooring + skirting in enclosed rooms, per sq.m
+    "TRC-08": 1100.0,   # terrace waterproofing (membrane + brickbat coba / screed), per sq.m
+    "TRC-09": 900.0,    # amenity-deck finish (pavers / IPS / anti-skid tiles), per sq.m
+    "TRC-10": 4500.0,   # parapet 1.2 m + MS railing, per running m
+    "TRC-11": 160.0,    # paint — OBD inside, texture outside, per sq.m
+    "TRC-12": 250.0,    # electrical, plumbing & fire services in enclosed rooms, per sq.ft
+}
+
+
+def terrace_part(p):
+    """Recreational / amenity floor or terrace: mostly open deck with a few enclosed rooms.
+
+    Inputs come from the CAD plan (slab outline, enclosed rooms, shear walls): slab_area, enclosed_area,
+    enclosed_perim, height, sw_area, sw_perim, parapet_len, slab (cast a slab above? 0/1), lmr_oht (₹ lump sum)."""
+    slab_area = _num(p.get("slab_area", 0), 0, 100000, "slab / deck area")
+    if slab_area <= 0:
+        raise ValueError("Enter the slab / deck area (m²) before adding a terrace or amenity floor.")
+    enc = _num(p.get("enclosed_area", 0), 0, slab_area, "enclosed room area")
+    enc_perim = _num(p.get("enclosed_perim", 0), 0, 20000, "enclosed room wall length")
+    if enc and not enc_perim:
+        enc_perim = 4.0 * enc ** 0.5 * 1.6          # rooms + partitions, ≈1.6 × the perimeter of one square
+    h = _num(p.get("height", 3.125), 0, 12, "floor height")
+    sw_area = _num(p.get("sw_area", 0), 0, 500, "shear wall cross-section")
+    sw_perim = _num(p.get("sw_perim", 0), 0, 5000, "shear wall perimeter")
+    parapet = _num(p.get("parapet_len", 0), 0, 5000, "parapet length") or 4.0 * slab_area ** 0.5 * 1.15
+    slab = bool(p.get("slab", 1))
+    thk = _num(p.get("slab_thk", 0.15), 0.0, 1.0, "slab thickness")
+    lmr = _num(p.get("lmr_oht", 0), 0, 1e10, "LMR / OHT amount")
+    R = dict(TERRACE_RATES, **{k: _num(v, 0, 1e7, k) for k, v in (p.get("rates") or {}).items() if k in TERRACE_RATES})
+    open_area = max(slab_area - enc - sw_area, 0.0)
+    wall_sqm = enc_perim * h * 0.85                       # less ≈15 % for doors / windows
+    L = []
+    add = lambda code, item, unit, q, prov: q > 0 and L.append({"code": code, "item": item, "unit": unit, "qty": round(q, 3),
+                                                                "wastage_pct": 0.0, "rate": R[code], "per_flat": False, "prov": prov})
+    sw_cum = sw_area * h
+    add("TRC-01", "RCC shear / lift walls at this level (M40, Aluform)", "cu.m", sw_cum, False)
+    add("TRC-02", "Reinforcement — walls @140 kg/m³" + (", slab @100 kg/m³" if slab else ""), "MT",
+        sw_cum * 0.14 + (slab_area * thk * 0.10 if slab else 0), not sw_cum)
+    add("TRC-03", "Aluform / formwork — walls" + (" + slab soffit" if slab else ""), "sq.m",
+        sw_perim * h + (slab_area if slab else 0), not sw_cum)
+    if slab:
+        add("TRC-04", f"RCC slab M30, {thk:.2f} m thick", "cu.m", slab_area * thk, True)
+    add("TRC-05", "150 mm AAC block masonry — enclosed rooms (less 15 % openings)", "sq.m", wall_sqm, True)
+    add("TRC-06", "Plaster both faces of room walls", "sq.m", wall_sqm * 2, True)
+    add("TRC-07", "Vitrified flooring + skirting — enclosed rooms", "sq.m", enc, True)
+    add("TRC-08", "Terrace waterproofing (membrane + brickbat coba / screed) — open deck", "sq.m", open_area, True)
+    add("TRC-09", "Amenity-deck finish (pavers / anti-skid tiles)", "sq.m", open_area, True)
+    add("TRC-10", "Parapet 1.2 m high + MS railing", "rm", parapet, True)
+    add("TRC-11", "Paint — OBD inside, texture outside", "sq.m", wall_sqm * 2, True)
+    add("TRC-12", "Electrical, plumbing & fire services — enclosed rooms", "sq.ft", enc * SQM_TO_SQFT, True)
+    if lmr:
+        L.append({"code": "TRC-13", "item": "Lift machine room + overhead water tank (lump sum)", "unit": "LS", "qty": 1.0,
+                  "wastage_pct": 0.0, "rate": lmr, "per_flat": False, "prov": True})
+    return {"id": uuid.uuid4().hex[:8], "kind": "terrace", "name": _name(p.get("name"), "Terrace / amenity floor"),
+            "floors": 1, "status": "approx", "gross_sqm": round(slab_area, 2), "flats_total": None,
+            "note": f"Deck {slab_area:.0f} m², enclosed rooms {enc:.0f} m², open {open_area:.0f} m²"
+                    + ("; shear walls measured" if sw_cum else ""),
+            "lines": L}
+
 
 def parking_part(p):
     """Parking / basement / podium levels: structure from areas + column/shear-wall sizes."""

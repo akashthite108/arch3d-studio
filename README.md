@@ -56,8 +56,18 @@ Or double-click `start_arch3d.bat`. Open http://127.0.0.1:8000.
 Open the **Building Estimate** tab:
 1. Render a plan (e.g. the typical floor), set your rates / spec set in the BOQ tab, then **Add the current plan** with the number of floors it is used on. The floor count is pre-filled from the drawing title (e.g. "2ND,3RD,4TH … 25TH FLOOR PLAN" → 14).
 2. Repeat for every plan (1st floor, refuge floors …). Tick **provisional** for a stand-in while a plan is pending; per-flat items can use the true flat count.
-3. **Add parking levels** (area per level, slabs, height, columns, shear-wall cross-section), **Add foundation** (footing area + concrete volume) and **lump-sum allowances** for parts still without drawings.
+3. **Add parking levels** (area per level, slabs, height, columns, shear-wall cross-section), **Add foundation** (footing area + concrete volume), **Add a terrace / recreational floor** (deck area, enclosed rooms, height, shear walls, parapet, LMR + OHT lump sum) and **lump-sum allowances** for parts still without drawings.
 4. **Save** the building (kept on the studio PC under `data/buildings/`) and **Export Excel** — one sheet per part plus a Summary, all with live formulas.
+
+## CAD files (DWG / DXF with many plans)
+Architects often share only the **.dwg**, with every plan of the building drawn side by side in model space. The studio handles that:
+- Upload the **.dwg** (or .dxf) and press *Inspect*. Every sheet titled "… PLAN" is found (sections / elevations skipped) and listed in **Plan in this CAD file**; the plan used on the most floors is selected first.
+- **Scale is read from the drawing's own dimension strings** (e.g. 1 unit = 500 mm), so no calibration is needed.
+- On the 2D tab, click two corners and **Use this area** to estimate only one tower of a combined drawing (e.g. Building B of a B + D recreational floor).
+- DWG needs one converter on the studio PC (DXF needs none):
+  - **ODA File Converter** (free, from opendesign.com) — found automatically, or set `ODA_CONVERTER` to its path; or
+  - **Node.js**, then once: `cd tools && npm install` (uses libredwg-web, GPL-3.0, run as a separate program).
+- **Accuracy note:** walls drawn in external reference files (xrefs) are *not* inside the .dwg. If the shear walls come from an xref, ask for the file with *xrefs bound*, or plot it to PDF — the PDF then gives the more accurate result.
 
 ## Plan types
 - **Floor plan** (several flats): the normal mode; floors read from the title.

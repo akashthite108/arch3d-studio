@@ -99,6 +99,21 @@ function render() {
         <button id="fAdd" type="button">Add foundation</button>
       </div>
       <div class="est-box">
+        <div class="est-h">Add a terrace / recreational (amenity) floor <span>open deck + a few enclosed rooms</span></div>
+        <div class="g2">
+          <label>Name<input id="tName" value="Recreational floor"/></label>
+          <label>Slab / deck area (m²)<input id="tArea" type="number" min="0" value="${P && P.type !== 'parking' ? Math.round(P.gross) : ''}"/></label>
+          <label>Enclosed room area (m²)<input id="tEnc" type="number" min="0" value="0"/></label>
+          <label>Room wall length (m) — or leave 0<input id="tPer" type="number" min="0" value="0"/></label>
+          <label>Floor height (m)<input id="tH" type="number" step="0.05" value="4.5"/></label>
+          <label>Shear-wall cross-section / perimeter<span style="display:flex;gap:4px;"><input id="tSw" type="number" step="0.01" min="0" value="0" style="width:50%;" title="m²"/><input id="tSwP" type="number" step="0.1" min="0" value="0" style="width:50%;" title="m"/></span></label>
+          <label>Parapet length (m) — or leave 0<input id="tPar" type="number" min="0" value="0"/></label>
+          <label>LMR + OHT lump sum (₹)<input id="tLmr" type="number" min="0" value="0"/></label>
+          <label style="flex-direction:row;align-items:center;gap:6px;margin-top:14px;"><input id="tSlab" type="checkbox" checked style="width:auto;"/> cast a slab at this level</label>
+        </div>
+        <button id="tAdd" type="button">Add terrace / amenity floor</button>
+      </div>
+      <div class="est-box">
         <div class="est-h">Add a lump-sum allowance <span>for parts whose drawings are pending</span></div>
         <div class="g2">
           <label>Name<input id="aName" placeholder="e.g. Terrace + LMR / OHWT"/></label>
@@ -124,6 +139,7 @@ function wire() {
   $('pAdd').onclick = async () => after(await api('/building/add', 'POST', { kind: 'plan', name: $('pName').value, floors: num('pFloors'), flats_total: num('pFlats') || null, provisional: $('pProv').checked }), 'Plan added');
   $('kAdd').onclick = async () => after(await api('/building/add', 'POST', { kind: 'parking', name: $('kName').value, levels: num('kLv'), area_sqm: num('kArea'), slabs: num('kSlabs'), slab_thk: num('kThk'), height_total: num('kH'), cols_n: num('kCn'), col_w: num('kCw') / 1000, col_d: num('kCd') / 1000, sw_area: num('kSw'), sw_perim: num('kSwP') }), 'Parking added');
   $('fAdd').onclick = async () => after(await api('/building/add', 'POST', { kind: 'foundation', footing_area: num('fArea'), concrete_cum: num('fVol') || null, avg_depth: num('fDep') }), 'Foundation added');
+  $('tAdd').onclick = async () => after(await api('/building/add', 'POST', { kind: 'terrace', name: $('tName').value, slab_area: num('tArea'), enclosed_area: num('tEnc'), enclosed_perim: num('tPer'), height: num('tH'), sw_area: num('tSw'), sw_perim: num('tSwP'), parapet_len: num('tPar'), lmr_oht: num('tLmr'), slab: $('tSlab').checked ? 1 : 0 }), 'Terrace / amenity floor added');
   $('aAdd').onclick = async () => after(await api('/building/add', 'POST', { kind: 'allowance', name: $('aName').value, amount: num('aAmt') }), 'Allowance added');
   document.querySelectorAll('#bldContainer input.fl').forEach(i => i.onchange = async () => after(await api('/building/update', 'POST', { id: i.dataset.id, floors: parseInt(i.value) || 1 }), 'Floors updated'));
   document.querySelectorAll('#bldContainer input.nm').forEach(i => i.onchange = async () => after(await api('/building/update', 'POST', { id: i.dataset.id, name: i.value }), 'Renamed'));

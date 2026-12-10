@@ -340,7 +340,10 @@ import { buildInteriors } from './interiors.js';
     if (pts.length >= 1) {
       ctx.fillStyle = '#ef4444'; ctx.beginPath(); ctx.arc(pts[0].x, pts[0].y, 7, 0, Math.PI * 2); ctx.fill();
     }
-    if (pts.length === 2) {
+    if (pts.length === 2 && cadTf) {
+      ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 3;
+      ctx.strokeRect(Math.min(pts[0].x, pts[1].x), Math.min(pts[0].y, pts[1].y), Math.abs(pts[1].x - pts[0].x), Math.abs(pts[1].y - pts[0].y));
+    } else if (pts.length === 2) {
       ctx.strokeStyle = '#06b6d4'; ctx.lineWidth = 3;
       ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[1].x, pts[1].y); ctx.stroke();
       ctx.fillStyle = '#22c55e'; ctx.beginPath(); ctx.arc(pts[1].x, pts[1].y, 7, 0, Math.PI * 2); ctx.fill();
@@ -579,6 +582,9 @@ import { buildInteriors } from './interiors.js';
   function defaultRole(layerStr, allLayers) {
     const u = layerStr.toUpperCase();
     if (u.startsWith('DXF |')) {
+      if (/\bWIN|WINDOW|SLIDER|VENT/.test(u)) return 'window';
+      if (/\bDOOR\b|\bDR\b/.test(u)) return 'door';
+      if (u.includes('PARAPET')) return 'ignore';
       if (u.includes('WALL') || u.includes('RCC') || u.includes('COL') || u.includes('SHEAR')) return 'wall';
       if (u.includes('TOILET') || u.includes('BATH') || u.includes('WC')) return 'sunk_05';
       if (u.includes('SITOUT') || u.includes('BALC') || u.includes('DECK')) return 'sunk_15';
@@ -606,15 +612,75 @@ import { buildInteriors } from './interiors.js';
 
   document.getElementById('inspectBtn').onclick = async () => {
     const fileInput = document.getElementById('cadFile');
-    if (!fileInput.files.length) return alert('Select a .pdf or .dxf file first.');
+    if (!fileInput.files.length) return alert('Select a .pdf, .dwg or .dxf file first.');
     const fd = new FormData(); fd.append('file', fileInput.files[0]);
-    const res = await fetch('/inspect', { method: 'POST', body: fd });
-    const data = await res.json();
     const boxEl = document.getElementById('layerBox');
     boxEl.style.display = 'block';
+    boxEl.innerText = /\.dwg$/i.test(fileInput.files[0].name) ? 'Converting DWG and finding the plans…' : 'Reading…';
+    const res = await fetch('/inspect', { method: 'POST', body: fd });
+    const data = await res.json();
     if (data.status !== 'ok') { boxEl.innerText = 'Error: ' + data.message; return; }
+    showInspect(data.info);
+  };
 
-    const allLayers = data.info.layers;
+  // ---- CAD (DWG / DXF): pick one plan of a multi-sheet file, or crop an area on the preview ----
+  let cadTf = null, cadLastPlan = null;
+  async function cadSelect(body) {        // block Render while the server switches plan / crop
+    const run = document.getElementById('runBtn');
+    run.disabled = true;
+    try {
+      return await (await fetch('/cad/select', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) })).json();
+    } finally { run.disabled = false; }
+  }
+  function showCadPlans(info) {
+    const wrap = document.getElementById('cadPlanWrap'), sel = document.getElementById('cadPlanSel');
+    const plans = info.plans || [];
+    if (!plans.length) { wrap.style.display = 'none'; return; }
+    wrap.style.display = 'block';
+    sel.innerHTML = plans.map(p => `<option value="${p.id}">${p.title.replace(/[<>&]/g, '')}${p.floors > 1 ? ' — ' + p.floors + ' floors' : ''}${p.level === 'parking' ? ' (parking)' : ''}</option>`).join('')
+      + (info.plan_id === null ? '<option value="" selected>Selected area (cropped)</option>' : '');
+    if (info.plan_id !== null && info.plan_id !== undefined) { sel.value = info.plan_id; cadLastPlan = info.plan_id; }
+    const mm = info.mm_per_unit, src = info.scale_source || '';
+    const ok = src === 'dimensions' || src === 'entered';
+    document.getElementById('cadPlanNote').innerHTML = `${plans.length} plan(s) found in the file. ` +
+      `<span style="color:${ok ? '#93c5fd' : '#fbbf24'}">Scale (${src}): 1 unit = <b>${mm >= 1 ? +mm.toFixed(1) : +mm.toFixed(4)} mm</b>.</span>` +
+      `<span style="display:flex;gap:4px;align-items:center;margin-top:4px;">1 unit = <input id="cadMm" type="number" step="any" value="${+mm.toFixed(4)}" style="width:90px;padding:3px 6px;"/> mm <button id="cadMmBtn" class="sec" type="button" style="width:auto;padding:3px 10px;margin:0;">Apply</button></span>` +
+      (ok ? '' : '<span style="color:#fbbf24">No dimension strings in this plan — check one known length (e.g. a 1.0 m door) and enter the scale.</span>');
+    document.getElementById('cadMmBtn').onclick = async () => {
+      const v = parseFloat(document.getElementById('cadMm').value);
+      if (!(v > 0)) return alert('Enter millimetres per drawing unit (e.g. 1, 10, 500, 1000).');
+      const d = await cadSelect({ mm_per_unit: v });
+      if (d.status !== 'ok') return alert(d.message);
+      showInspect(d.info);
+    };
+  }
+  document.getElementById('cadPlanSel').onchange = async (e) => {
+    if (e.target.value === '') return;
+    const boxEl = document.getElementById('layerBox'); boxEl.innerText = 'Loading plan…';
+    const d = await cadSelect({ plan_id: parseInt(e.target.value) });
+    if (d.status !== 'ok') { boxEl.innerText = 'Error: ' + d.message; return; }
+    showInspect(d.info);
+  };
+  document.getElementById('cropApplyBtn').onclick = async () => {
+    if (!cadTf || pts.length !== 2) return alert('Click two corners on the drawing first.');
+    const toW = (p) => [cadTf.x0 + p.x / canvas.width * (cadTf.x1 - cadTf.x0), cadTf.y1 - p.y / canvas.height * (cadTf.y1 - cadTf.y0)];
+    const a = toW(pts[0]), b = toW(pts[1]);
+    const region = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+    const boxEl = document.getElementById('layerBox'); boxEl.innerText = 'Cropping…';
+    const d = await cadSelect({ region });
+    if (d.status !== 'ok') { boxEl.innerText = 'Error: ' + d.message; return; }
+    pts = []; showInspect(d.info);
+  };
+  document.getElementById('cropResetBtn').onclick = () => {
+    const sel = document.getElementById('cadPlanSel');
+    if (!sel.options.length) return;
+    sel.value = cadLastPlan !== null ? cadLastPlan : sel.options[0].value;
+    sel.onchange({ target: sel });
+  };
+
+  function showInspect(info) {
+    const boxEl = document.getElementById('layerBox');
+    const allLayers = info.layers;
     boxEl.innerHTML = '<b>Assign Layer Roles (Auto-Detected):</b><br/>' + allLayers.map(l => {
       let role = defaultRole(l.layer, allLayers);
       // colour list doesn't know this style, but its geometry looks like walls -> suggest Wall
@@ -636,7 +702,12 @@ import { buildInteriors } from './interiors.js';
       </div>`;
     }).join('');
 
+    const info_ = info, data = { info: info_ };
+    document.getElementById('cropBar').style.display = data.info.mode === 'dxf' ? 'block' : 'none';
+    document.getElementById('calBar').style.display = data.info.mode === 'dxf' ? 'none' : '';
     if (data.info.mode === 'pdf') {
+      document.getElementById('cadPlanWrap').style.display = 'none';
+      cadTf = null;
       pageW_pt = data.info.page_w_pt; pageH_pt = data.info.page_h_pt;
       pts = []; customMPerPt = 0.0;
       if (data.info.detected_scale) {
@@ -650,10 +721,14 @@ import { buildInteriors } from './interiors.js';
       pdfImg.onload = () => { showTab('2d'); drawCanvas(); };
       pdfImg.src = '/preview.png?t=' + Date.now();
     } else {
-      document.getElementById('calStatus').innerText = 'DXF Mode: Auto-scaled from CAD units.';
-      showTab('3d');
+      showCadPlans(data.info);
+      applyPlanTitle(data.info.plan_title);
+      cadTf = data.info.preview || null; pts = [];
+      document.getElementById('calStatus').innerText = 'CAD mode: scale from the drawing\'s dimensions / units. Use the 2D tab to crop one tower or area.';
+      if (cadTf) { pdfImg.onload = () => { showTab('2d'); drawCanvas(); }; pdfImg.src = '/preview.png?t=' + Date.now(); }
+      else showTab('3d');
     }
-  };
+  }
 
   function updateShareLink() {
     const wc = encodeURIComponent(document.getElementById('wallColor').value);

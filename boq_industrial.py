@@ -231,6 +231,16 @@ def _tile_spec(name, default):
     return f"{a}×{b}", per_box
 
 
+def _steel_grade(name, default="Fe500D"):
+    """Steel grade(s) named in the reinforcement item, e.g. 'Fe415/Fe500' from the signed spec."""
+    g = []
+    for m in re.findall(r"Fe\s*-?\s*(\d{3})\s*(D?)", name or "", flags=re.I):
+        v = "Fe" + m[0] + m[1].upper()
+        if v not in g:
+            g.append(v)
+    return "/".join(g) if g else default
+
+
 def _build_materials(q, masonry_vol_net, num_floors, openings=None, names=None):
     """Site material takeoff from the CURRENT procurement quantities (q: code -> procure qty),
     plus door / window items from the drawing's Schedule of Openings. Tile sizes, paint systems
@@ -248,7 +258,7 @@ def _build_materials(q, masonry_vol_net, num_floors, openings=None, names=None):
     aac_vol_proc = round(masonry_vol_net * 1.05, 2)
     raw = [
         ("Ready-Mix Concrete (M30/M35 RMC — Slab, Walls, Columns, Beams)", "cu.m", round(g("RCC-01") + g("RCC-02") + g("RCC-06") + g("RCC-07"), 2)),
-        ("Reinforcement Steel (Fe500D — Thumb-Rule)", "MT", g("RCC-03")),
+        (f"Reinforcement Steel ({_steel_grade(nm('RCC-03'))} — Thumb-Rule)", "MT", g("RCC-03")),
         ("AAC Blocks (600×200×150mm equiv.)", "Nos", math.ceil(aac_vol_proc / 0.018) if aac_vol_proc > 0 else 0),
         ("AAC Block Jointing Adhesive (40kg Bags)", "Bags", math.ceil(g("MSN-01") / 12.0) if g("MSN-01") > 0 else 0),
         ("Vitrified Floor Tiles 600×1200 (Boxes @ 1.44 m²)", "Boxes", math.ceil(g("FLR-01") / 1.44)),
@@ -576,7 +586,17 @@ def compute_industrial_boq(
     )
 
 
-def _build_scope_notes(include_provisional: bool, single_unit: bool = False):
+def _build_scope_notes(include_provisional: bool, single_unit: bool = False, names=None):
+    notes = _build_scope_notes_raw(include_provisional, single_unit)
+    nm = lambda c: (names or {}).get(c, "") or ""
+    steel = _steel_grade(nm("RCC-03"))
+    wet = nm("FLR-02").lower()
+    floor_word = "vitrified" if ("vitrified" in wet and "anti" not in wet) else "vitrified/anti-skid"
+    fix = lambda t: t.replace("Fe500D", steel).replace("vitrified/anti-skid", floor_word)
+    return {k: ([fix(t) for t in v] if isinstance(v, list) else v) for k, v in notes.items()}
+
+
+def _build_scope_notes_raw(include_provisional: bool, single_unit: bool = False):
     if single_unit:
         return {
             "inclusions": [
@@ -716,7 +736,8 @@ def recalculate_boq_totals(
         s["mode_label"] = "Full Turnkey Typical-Floor Estimate (Civil + Provisional MEP/Doors)"
     else:
         s["mode_label"] = "Typical-Floor Civil & Core Finishes Only"
-    s["scope"] = _build_scope_notes(inc_prov, single_unit=is_single)
+    _nm0 = {it["code"]: (item_names or {}).get(it["code"]) or it["item"] for it in boq_data["items"]}
+    s["scope"] = _build_scope_notes(inc_prov, single_unit=is_single, names=_nm0)
     if s.get("wall_structure") == "none":
         s["scope"]["exclusions"] = s["scope"]["exclusions"] + [
             "RCC shear walls & columns: set as not in this plan — all drawn walls billed as AAC; add structural RCC from the R.C.C. consultant's drawings."

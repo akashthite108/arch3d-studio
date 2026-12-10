@@ -577,3 +577,114 @@ def test_material_list_follows_spec_wording():
     assert "Toilet Floor Tiles 600×1200" in mats and "Wall Dado Tiles 600×1200" in mats
     assert "OBD Acrylic" in mats and "Texture Finish" in mats and "Laminated flush toilet door" in mats
     assert "300×300" not in mats and "Emulsion" not in mats and "WPC" not in mats
+
+
+# ---------------- CAD files with several sheets (architect's DWG → DXF) ----------------
+def _two_sheet_dxf():
+    """Two sheets in model space at 1 unit = 500 mm: a 10 m × 8 m typical floor and a parking plan."""
+    doc = ezdxf.new("R2018")
+    msp = doc.modelspace()
+    for ox, title in ((0, "2ND,3RD,4TH,5TH FLOOR PLAN"), (100, "BASEMENT 1 FLOOR PLAN")):
+        msp.add_lwpolyline([(ox, 0), (ox + 60, 0), (ox + 60, 42), (ox, 42)], close=True, dxfattribs={"layer": "FRAME"})
+        msp.add_text(title, height=0.8, dxfattribs={"layer": "TXT", "insert": (ox + 20, 3)})
+        x0, y0 = ox + 15, 15                                   # 20 × 16 units = 10 m × 8 m
+        for a, b in (((0, 0), (20, 0)), ((20, 0), (20, 16)), ((20, 16), (0, 16)), ((0, 16), (0, 0))):
+            msp.add_line((x0 + a[0], y0 + a[1]), (x0 + b[0], y0 + b[1]), dxfattribs={"layer": "WALL"})
+        for k in range(6):                                     # 6 dimension strings: 10 m, 8 m … (≥5 needed)
+            L = 20 - 2 * k
+            d = msp.add_linear_dim(base=(x0, y0 - 2 - k), p1=(x0, y0), p2=(x0 + L, y0), dxfattribs={"layer": "DIM"})
+            d.dimension.dxf.text = str(L * 500)
+            d.render()
+    import io as _io
+    s = _io.StringIO(); doc.write(s)
+    return s.getvalue().encode("utf-8")
+
+
+def test_cad_finds_each_plan_and_its_scale():
+    import cad
+    doc = cad.read_doc(_two_sheet_dxf())
+    plans = cad.find_plans(doc)
+    titles = [p["title"] for p in plans]
+    assert any("2ND" in t for t in titles) and any("BASEMENT" in t for t in titles)
+    typ = next(p for p in plans if "2ND" in p["title"])
+    assert typ["plan_title"]["count"] == 4
+    assert typ["mm_per_unit"] == pytest.approx(500, rel=0.02)
+    dxf, n = cad.crop_to_dxf(doc, typ["bbox"], typ["mm_per_unit"], typ.get("plan_bbox"))
+    out = ezdxf.read(__import__("io").StringIO(dxf.decode("utf-8")))
+    xs = [v for e in out.modelspace().query("LINE[layer=='WALL']") for v in (e.dxf.start.x, e.dxf.end.x)]
+    assert max(xs) - min(xs) == pytest.approx(10000, rel=0.01)          # 10 m, in mm, only this sheet's walls
+    assert len(out.modelspace().query("LINE[layer=='WALL']")) == 4
+
+
+def test_cad_api_picks_plan_and_crop():
+    from fastapi.testclient import TestClient
+    c = TestClient(main.app)
+    d = c.post("/inspect", files={"file": ("tower.dxf", _two_sheet_dxf())}).json()
+    assert d["status"] == "ok"
+    info = d["info"]
+    assert len(info["plans"]) == 2
+    first = next(p for p in info["plans"] if p["id"] == info["plan_id"])
+    assert "2ND" in first["title"]                                    # default: the plan used on most floors
+    other = next(p for p in info["plans"] if p["id"] != info["plan_id"])
+    d2 = c.post("/cad/select", json={"plan_id": other["id"]}).json()
+    assert d2["status"] == "ok" and d2["info"]["plan_title"]["level"] == "parking"
+    bad = c.post("/cad/select", json={"region": [5, 5, 1, 1]})
+    assert bad.status_code == 400
+    r = c.post("/convert", files={"file": ("tower.dxf", _two_sheet_dxf())}, data={"selected_walls": "DXF | WALL"})
+    assert r.json()["status"] == "ok"
+
+
+def test_dwg_without_converter_gives_clear_message(monkeypatch):
+    import cad
+    monkeypatch.setattr(cad, "_oda_converter", lambda: None)
+    monkeypatch.setattr(cad.shutil, "which", lambda *_: None)
+    with pytest.raises(ValueError) as e:
+        cad.dwg_to_dxf(b"AC1032" + b"\0" * 100)
+    assert "ODA" in str(e.value) or "DXF" in str(e.value)
+
+
+def test_terrace_amenity_part():
+    import building as bld
+    with pytest.raises(ValueError):
+        bld.terrace_part({"slab_area": 0})
+    p = bld.terrace_part({"slab_area": 767, "enclosed_area": 226, "height": 4.5, "sw_area": 22, "sw_perim": 160,
+                          "lmr_oht": 2500000})
+    q = {ln["code"]: ln["qty"] for ln in p["lines"]}
+    assert q["TRC-01"] == pytest.approx(99.0)                 # 22 m² × 4.5 m
+    assert q["TRC-08"] == pytest.approx(767 - 226 - 22)       # open deck waterproofed
+    assert q["TRC-13"] == 1.0
+    no_slab = bld.terrace_part({"slab_area": 767, "slab": 0})
+    assert "TRC-04" not in {ln["code"] for ln in no_slab["lines"]}
+    b = bld.new_building("T"); b["parts"].append(p)
+    assert bld.summarize(b)["totals"]["direct"] > 0
+    assert bld.to_xlsx_bytes(b)[:2] == b"PK"
+
+
+def test_steel_grade_follows_spec():
+    from boq_industrial import recalculate_boq_totals, BUILTIN_PROFILES, _steel_grade
+    assert _steel_grade("TMT Fe415 / Fe-500") == "Fe415/Fe500" and _steel_grade("") == "Fe500D"
+    b = _bq()
+    P = next(iter(BUILTIN_PROFILES.values()))
+    recalculate_boq_totals(b, rates_override=P["rates"], item_names=P["items"])
+    mats = " | ".join(m["material"] for m in b["materials"])
+    assert "Fe500/Fe415" in mats and "Fe500D" not in mats
+    scope = " ".join(b["summary"]["scope"]["inclusions"])
+    assert "Fe500D" not in scope
+
+
+def test_cad_scale_fallback_and_override():
+    """A plan with no dimension strings borrows the scale of the other plans; the user can override it."""
+    from fastapi.testclient import TestClient
+    doc = ezdxf.read(__import__("io").StringIO(_two_sheet_dxf().decode("utf-8")))
+    for d in list(doc.modelspace().query("DIMENSION")):
+        if d.dxf.defpoint2.x > 100:                       # strip the basement sheet's dimensions
+            doc.modelspace().delete_entity(d)
+    s = __import__("io").StringIO(); doc.write(s)
+    c = TestClient(main.app)
+    info = c.post("/inspect", files={"file": ("t.dxf", s.getvalue().encode())}).json()["info"]
+    base = next(p for p in info["plans"] if "BASEMENT" in p["title"])
+    i2 = c.post("/cad/select", json={"plan_id": base["id"]}).json()["info"]
+    assert i2["scale_source"] == "other plans in this file" and i2["mm_per_unit"] == pytest.approx(500, rel=0.02)
+    i3 = c.post("/cad/select", json={"mm_per_unit": 250}).json()["info"]
+    assert i3["scale_source"] == "entered" and i3["mm_per_unit"] == 250 and i3["plan_id"] == base["id"]
+    assert c.post("/cad/select", json={"mm_per_unit": -5}).status_code == 400

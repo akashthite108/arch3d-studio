@@ -27,6 +27,7 @@ from boq_industrial import BUILTIN_PROFILES, boq_to_printable_html, boq_to_xlsx_
 from engine import *  # noqa: F401,F403  (engine API re-exported: parse_pdf_to_3d, inspect_pdf, ...)
 from engine import inspect_dxf, inspect_pdf, parse_dxf_to_3d, parse_pdf_to_3d
 import building as bld
+import cad
 
 WEB = Path(__file__).resolve().parent / "web"
 app = FastAPI(title="Arch3D Exact Studio v2.1 + BOQ")
@@ -133,17 +134,128 @@ def api_lan(request: Request):
     return {"urls": [f"http://{ip}:{port}/" for ip in lan_addresses()]}
 
 
+def _cad_load(S, content, fname):
+    """DWG/DXF upload -> DXF bytes + parsed doc + plans found in model space (cached by content)."""
+    key = (fname, len(content), hash(content[:4096]), hash(content[-4096:]))
+    if S.get("cad_key") == key and S.get("cad_doc") is not None:
+        return
+    dxf = cad.dwg_to_dxf(content) if fname.endswith(".dwg") else content
+    doc = cad.read_doc(dxf)
+    S.update(cad_key=key, cad_doc=doc, cad_plans=cad.find_plans(doc), cad_region=None, cad_crop=None, cad_mm_user=None)
+
+
+_UNIT_MM = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}
+
+
+def _cad_scale(doc, plans, p, region):
+    """mm per drawing unit and where it came from: the plan's own dimension strings, other plans
+    of the same file, dimensions inside a drawn area, or (last resort) the file's unit setting."""
+    if p and p.get("mm_per_unit"):
+        return p["mm_per_unit"], "dimensions"
+    if region:
+        mm, n = cad.dimension_scale(doc.modelspace(), region)
+        if mm:
+            return mm, "dimensions"
+    others = sorted(q["mm_per_unit"] for q in plans if q.get("mm_per_unit"))
+    if others:
+        return others[len(others) // 2], "other plans in this file"
+    return _UNIT_MM.get(doc.header.get("$INSUNITS", 4), 1.0), "file units (no dimensions found — check!)"
+
+
+def _cad_info(S, plan_id=None, region=None, mm_override=None):
+    """Layers + preview for one plan (or a user-drawn area) of the loaded CAD file."""
+    doc, plans = S["cad_doc"], S.get("cad_plans") or []
+    if plan_id is not None:
+        p = next((q for q in plans if q["id"] == plan_id), None)
+    else:   # default: the plan that serves the most floors (the typical floor), else the first
+        p = max(plans, key=lambda q: ((q.get("plan_title") or {}).get("count", 0), -q["id"])) if plans else None
+    if mm_override:
+        mm, src = mm_override, "entered"
+        S["cad_mm_user"] = mm
+    else:
+        mm, src = _cad_scale(doc, plans, None if region else p, region)
+        if src != "dimensions" and S.get("cad_mm_user"):
+            mm, src = S["cad_mm_user"], "entered"
+    if region:
+        S["cad_region"] = {"bbox": region, "geom": region, "mm": mm, "title": None}
+    elif p:
+        S["cad_region"] = {"bbox": p["bbox"], "geom": p.get("plan_bbox") or p["bbox"], "mm": mm, "title": p.get("plan_title")}
+    else:
+        S["cad_region"] = {"bbox": None, "geom": None, "mm": mm, "title": None}
+    R = S["cad_region"]
+    if R["bbox"]:
+        dxf, n = cad.crop_to_dxf(doc, R["bbox"], R["mm"], R["geom"])
+    else:   # no sheets found: the whole drawing, scaled to mm
+        from ezdxf import bbox as _bb
+        ext = _bb.extents(doc.modelspace(), fast=True)
+        if not ext.has_data:
+            raise ValueError("The CAD file has no drawing in model space.")
+        box = [ext.extmin.x - 1, ext.extmin.y - 1, ext.extmax.x + 1, ext.extmax.y + 1]
+        R["bbox"] = R["geom"] = box
+        dxf, n = cad.crop_to_dxf(doc, box, R["mm"], None)
+    S["cad_crop"] = dxf
+    info = inspect_dxf(dxf)
+    try:
+        png, tf = cad.preview_png(doc, R["geom"])
+        S["png"] = png
+        info["preview"] = tf
+    except ValueError:
+        S["png"] = None
+    info["plans"] = [{"id": q["id"], "title": q["title"], "floors": (q.get("plan_title") or {}).get("count", 0),
+                      "level": (q.get("plan_title") or {}).get("level"), "mm_per_unit": q["mm_per_unit"]} for q in plans]
+    info["plan_id"] = p["id"] if (p and not region) else None
+    S["cad_plan_id"] = info["plan_id"]
+    info["plan_title"] = R["title"]
+    info["mm_per_unit"] = R["mm"]
+    info["scale_source"] = src
+    return info
+
+
 @app.post("/inspect")
 async def inspect_file(request: Request, file: UploadFile = File(...)):
     S = session_for(request)
     try:
         content = await file.read()
         fname = (file.filename or "").lower()
-        info = inspect_dxf(content) if fname.endswith(".dxf") else inspect_pdf(content)
-        S["png"] = info.pop("_preview_png", None)
+        if fname.endswith((".dxf", ".dwg")):
+            _cad_load(S, content, fname)
+            info = _cad_info(S)
+        else:
+            S["cad_doc"] = None
+            info = inspect_pdf(content)
+            S["png"] = info.pop("_preview_png", None)
         S["page_w"], S["page_h"] = info.get("page_w_pt", 0.0), info.get("page_h_pt", 0.0)
         return JSONResponse({"status": "ok", "info": info})
     except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=400)
+
+
+@app.post("/cad/select")
+def cad_select(request: Request, payload: dict = Body(...)):
+    """Pick another plan of the loaded CAD file, or a rectangle drawn on the preview."""
+    S = session_for(request)
+    if S.get("cad_doc") is None:
+        return JSONResponse({"status": "error", "message": "Inspect a DWG / DXF first."}, status_code=400)
+    try:
+        region = payload.get("region")
+        if region is not None:
+            region = [float(v) for v in region]
+            if len(region) != 4 or region[2] <= region[0] or region[3] <= region[1]:
+                raise ValueError("Bad area.")
+        pid = payload.get("plan_id")
+        mm = payload.get("mm_per_unit")
+        mm = float(mm) if mm not in (None, "", 0, "0") else None
+        if mm is not None and not (0.001 <= mm <= 100000):
+            raise ValueError("Scale must be between 0.001 and 100000 mm per unit.")
+        if region is None and pid in (None, "") and S.get("cad_region") and mm:   # re-scale the current selection
+            R = S["cad_region"]
+            if R["title"] is None and R["bbox"]:
+                region = R["bbox"]
+            else:
+                pid = S.get("cad_plan_id")
+        info = _cad_info(S, int(pid) if pid not in (None, "") else None, region, mm)
+        return {"status": "ok", "info": info}
+    except (ValueError, TypeError) as e:
         return JSONResponse({"status": "error", "message": str(e)}, status_code=400)
 
 
@@ -188,7 +300,11 @@ async def convert_file(
         fname = (file.filename or "").lower()
         ws = wall_structure if wall_structure in ("auto", "thickness", "none") else "auto"
         rmt = max(0.05, min(rcc_min_thick, 1.0))
-        if fname.endswith(".dxf"):
+        if fname.endswith((".dxf", ".dwg")):
+            _cad_load(S, content, fname)          # cached: same file as inspected -> no reconversion
+            if S.get("cad_crop") is None:
+                _cad_info(S)
+            content = S["cad_crop"]
             glb_bytes, audit, room_labels, boq_report = parse_dxf_to_3d(
                 content, wall_height, line_thickness, seal_radius, max_wall_thick,
                 selected_walls, selected_sunk_05, selected_sunk_15, selected_sunk_20,
@@ -429,6 +545,8 @@ def building_add(request: Request, payload: dict = Body(...)):
             part = bld.foundation_part(payload)
         elif kind == "allowance":
             part = bld.allowance_part(payload)
+        elif kind == "terrace":
+            part = bld.terrace_part(payload)
         else:
             return _bad("Unknown part type.")
     except ValueError as e:

@@ -21,10 +21,15 @@
     <h2>Arch3D Exact Studio v2.1</h2>
     <div id="lanInfo" style="font-size:11px;color:#93c5fd;line-height:1.4;"></div>
     <div>
-      <label>Upload Vector Layout (.PDF or .DXF)</label>
-      <input type="file" id="cadFile" accept=".pdf,.dxf" />
+      <label>Upload Vector Layout (.PDF, .DWG or .DXF)</label>
+      <input type="file" id="cadFile" accept=".pdf,.dxf,.dwg" />
     </div>
     <button class="sec" id="inspectBtn">1. Inspect Layers &amp; 2D Preview</button>
+    <div id="cadPlanWrap" style="display:none;margin:6px 0;">
+      <label>Plan in this CAD file</label>
+      <select id="cadPlanSel"></select>
+      <div id="cadPlanNote" style="font-size:10px;color:#93c5fd;margin-top:3px;"></div>
+    </div>
     <div id="layerBox" style="display:none;"></div>
     <div class="row">
       <div>
@@ -118,7 +123,7 @@
       <a id="shareBtn" class="share" href="/share.html" download="client_3d_view.html">Share Client 3D (.HTML)</a>
       <button class="sec" id="openClientBtn" style="display:none;">Open Client 3D Tab</button>
     </div>
-    <div id="audit">Upload <b>.pdf</b> or <b>.dxf</b> → Click <b>1. Inspect</b> → Click <b>2. Render 3D &amp; Generate BOQ</b>.</div>
+    <div id="audit">Upload <b>.pdf</b>, <b>.dwg</b> or <b>.dxf</b> → Click <b>1. Inspect</b> → Click <b>2. Render 3D &amp; Generate BOQ</b>.</div>
   </div>
 
   <div id="main">
@@ -146,6 +151,11 @@
       </div>
     </div>
     <div id="view2d">
+      <div id="cropBar" style="display:none;">
+        <span>CAD file: click <b>two corners</b> on the drawing to estimate only that area (e.g. one tower of a combined plan).</span>
+        <button id="cropApplyBtn" class="warn" style="width:auto;display:inline-block;padding:6px 14px;">Use this area</button>
+        <button id="cropResetBtn" class="sec" style="width:auto;display:inline-block;padding:6px 14px;">Whole plan</button>
+      </div>
       <div id="calBar">
         <span>Click <b>Point A</b> &amp; <b>Point B</b> on any known wall:</span>
         <input type="number" id="knownLen" value="4.55" step="0.01" />

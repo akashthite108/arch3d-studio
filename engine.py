@@ -313,6 +313,24 @@ def classify_plan(title_info, gross_sqm: float, flats: int, labels) -> str:
     return "floor"
 
 
+def drop_stray_geometry(rcc_polygons, masonry_lines, gap=2.0):
+    """Keep the plan, drop wall-layer pieces lying away from it (legend swatches, key plans,
+    title-block marks drawn on a wall layer). Clusters further than `gap` m from the largest
+    cluster and smaller than 15 % of it are removed."""
+    geoms = [g for g in list(rcc_polygons) + list(masonry_lines) if g is not None and not g.is_empty]
+    if len(geoms) < 4:
+        return rcc_polygons, masonry_lines
+    blob = unary_union([g.buffer(gap / 2.0) for g in geoms])
+    parts = sorted(extract_polys(blob), key=lambda p: -p.area)
+    if len(parts) < 2:
+        return rcc_polygons, masonry_lines
+    keep = [p for p in parts if p.area >= 0.15 * parts[0].area]
+    zone = unary_union(keep)
+    from shapely.prepared import prep
+    zp = prep(zone)
+    return [g for g in rcc_polygons if zp.intersects(g)], [g for g in masonry_lines if zp.intersects(g)]
+
+
 def is_frame_junk(d, frame) -> bool:
     if not frame:
         return False
@@ -2110,6 +2128,7 @@ def parse_dxf_to_3d(
         dxf_ws, dxf_reason = detect_wall_structure("\n".join(all_text))
         if wall_structure != "auto":
             dxf_reason = "Set manually."
+        rcc_polygons, masonry_lines = drop_stray_geometry(rcc_polygons, masonry_lines)
         result = build_3d_scene_from_geometry(
             rcc_polygons,
             masonry_lines,

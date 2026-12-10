@@ -1,0 +1,7 @@
+{
+  "name": "arch3d-cad-tools",
+  "private": true,
+  "type": "module",
+  "description": "DWG -> DXF conversion for Arch3D Exact Studio (LibreDWG WebAssembly)",
+  "dependencies": { "@mlightcad/libredwg-web": "0.9.11" }
+}

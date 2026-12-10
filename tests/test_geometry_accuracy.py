@@ -528,6 +528,9 @@ def test_building_combines_parts_and_exports_formulas():
     assert bld.summarize(b)["parts"][0]["floors"] == 12
     with pytest.raises(ValueError):
         bld.parking_part({"levels": 99})
+    for bad in (lambda: bld.parking_part({"levels": 1}), lambda: bld.foundation_part({}), lambda: bld.allowance_part({"name": "x"})):
+        with pytest.raises(ValueError):
+            bad()          # empty forms are refused instead of adding a ₹0 part
 
 
 def test_building_api_and_spec_profiles(tmp_path, monkeypatch):

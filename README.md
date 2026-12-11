@@ -82,6 +82,7 @@ Saved sets now keep **item wording** as well as rates, so a project's signed spe
 
 ## 3D viewer
 - **🏢 Tower view**: the whole building in 3D from the Building Estimate tab — parking / podium levels, every floor at its floor number (each plan part keeps its own 3D model when added), roof slab, 26th / terrace floors, with floor tags (Room Labels button). Use 📷 HD Capture to save it.
+- **🎬 Video**: presentation MP4 of the floor or the whole tower — camera moves *Showcase* (orbit then top view), *Orbit 360°* or *Fly-up* (street level to roof), 10–30 s, 720p to 4K, optional title and second line, fades in and out. Rendered frame by frame (smooth on any computer) and encoded in the browser (Chrome / Edge).
 - **📷 HD Capture**: saves the current 3D view as a PNG at Full HD, 2K, 4K, 6K or 8K (rendered in tiles, so larger than the screen), with sharper shadows while capturing. Options: transparent background, hide ground plane. Labels, interiors and sky follow the current buttons.
 - **Doors & windows in 3D**: every opening tag from the schedule is matched to its wall opening (two wall ends facing each other, or a wall end and a corner face) of a fitting width; doors get an open leaf and the wall above, windows get sill wall, frame, glass and lintel, sliders full-height glass. Windows must face outside; doors need clear floor on both sides. The sidebar shows how many tags were placed.
 - **Walkthrough**: click **Walkthrough** (studio and the shared client HTML). W A S D / arrow keys move, mouse looks, Shift runs, Esc exits. Eye height 1.6 m; walls block you (window sills too), doors don't. Needs a desktop browser with a mouse.
@@ -113,4 +114,4 @@ The regression suite checks a 10 m × 8 m plan, drawn several ways, gives exactl
 - **No secrets in code:** keep passwords / keys in environment variables or a `.env` file (git-ignored).
 
 ## Third-party components
-Python and JavaScript libraries keep their own licences (see `requirements.txt`, `tools/package.json`, `web/vendor`). Before selling or hosting the studio commercially, check in particular **PyMuPDF (AGPL-3.0 / commercial licence from Artifex)** and **libredwg-web (GPL-3.0)**; the ODA File Converter has its own terms.
+Python and JavaScript libraries keep their own licences (see `requirements.txt`, `tools/package.json`, `web/vendor` — Three.js MIT, mp4-muxer MIT). Before selling or hosting the studio commercially, check in particular **PyMuPDF (AGPL-3.0 / commercial licence from Artifex)** and **libredwg-web (GPL-3.0)**; the ODA File Converter has its own terms.

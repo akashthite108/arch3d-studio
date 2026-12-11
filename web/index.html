@@ -150,6 +150,7 @@
         </select>
         <button id="walkBtn" style="background:#16a34a;">Walkthrough</button>
         <button id="towerBtn" style="background:#0369a1;" title="Whole building: every floor stacked from the Building Estimate tab">🏢 Tower view</button>
+        <button id="videoBtn" style="background:#be185d;" title="Export a presentation video of the floor or the tower">🎬 Video</button>
         <button id="captureBtn" style="background:#7c3aed;" title="Save the current 3D view as a high-resolution picture">📷 HD Capture</button>
       </div>
     </div>
@@ -170,6 +171,27 @@
     </div>
     <div id="view3d">
       <div id="measureHud"></div>
+      <div id="vidPanel" class="tool-panel">
+        <div class="cap-h">🎬 Presentation video <span id="vidClose" title="Close">✕</span></div>
+        <label>Camera move
+          <select id="vidPath">
+            <option value="showcase">Showcase — orbit, then top view</option>
+            <option value="orbit">Orbit 360°</option>
+            <option value="flyup">Fly-up — street level to roof (tower)</option>
+          </select>
+        </label>
+        <label>Length
+          <select id="vidSecs"><option value="10">10 seconds</option><option value="15" selected>15 seconds</option><option value="20">20 seconds</option><option value="30">30 seconds</option></select>
+        </label>
+        <label>Quality
+          <select id="vidRes"><option value="1280x720">HD 720p (small file, WhatsApp)</option><option value="1920x1080" selected>Full HD 1080p (recommended)</option><option value="2560x1440">2K 1440p</option><option value="3840x2160">4K 2160p</option></select>
+        </label>
+        <label>Title on video (optional)<input id="vidTitle" type="text" maxlength="60" placeholder="e.g. Oriana World — Building B"/></label>
+        <label>Second line (optional)<input id="vidSub" type="text" maxlength="80" placeholder="e.g. Typical floor · 2 & 3 BHK"/></label>
+        <div class="cap-note">Films the floor, or the whole tower when Tower view is on. Labels, interiors and sky follow the toolbar. Rendered frame by frame, so it is smooth on any computer. Saved as MP4.</div>
+        <button id="vidGo" type="button">Make video</button>
+        <div id="vidStatus" class="tool-status"></div>
+      </div>
       <div id="capPanel">
         <div class="cap-h">📷 HD capture of this view <span id="capClose" title="Close">✕</span></div>
         <label>Picture size

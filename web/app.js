@@ -8,6 +8,7 @@ import { createWalkthrough } from './walk.js';
 import { buildInteriors } from './interiors.js';
 import { captureHD } from './capture.js';
 import { buildTower } from './tower.js';
+import { recordVideo } from './video.js';
   const tab2d = document.getElementById('tab2d');
   const tab3d = document.getElementById('tab3d');
   const tabBoq = document.getElementById('tabBoq');
@@ -582,6 +583,7 @@ import { buildTower } from './tower.js';
   document.getElementById('captureBtn').onclick = () => {
     showTab('3d');
     capPanel.style.display = capPanel.style.display === 'block' ? 'none' : 'block';
+    if (capPanel.style.display === 'block') document.getElementById('vidPanel').style.display = 'none';
   };
   document.getElementById('capClose').onclick = () => { capPanel.style.display = 'none'; };
   document.getElementById('capGo').onclick = async () => {
@@ -686,6 +688,48 @@ import { buildTower } from './tower.js';
     } finally { towerBtn.disabled = false; }
   };
   window.__arch3d.tower = () => towerGroup;
+
+  // ---- Presentation video ----
+  const vidPanel = document.getElementById('vidPanel');
+  document.getElementById('videoBtn').onclick = () => {
+    showTab('3d');
+    const open = vidPanel.style.display !== 'block';
+    vidPanel.style.display = open ? 'block' : 'none';
+    if (open) { capPanel.style.display = 'none'; document.getElementById('vidPath').value = towerOn ? 'flyup' : 'showcase'; }
+  };
+  document.getElementById('vidClose').onclick = () => { vidPanel.style.display = 'none'; };
+  document.getElementById('vidGo').onclick = async () => {
+    const subject = towerOn ? towerGroup : currentModel;
+    if (!subject) return alert('Render a 3D model first.');
+    if (walk.active()) return alert('Leave the walkthrough first (press Esc).');
+    const [W, H] = document.getElementById('vidRes').value.split('x').map(Number);
+    const bx = new THREE.Box3().setFromObject(subject);
+    const c = bx.getCenter(new THREE.Vector3()), sz = bx.getSize(new THREE.Vector3());
+    const status = document.getElementById('vidStatus'), btn = document.getElementById('vidGo');
+    btn.disabled = true; capturing = true; status.textContent = 'Rendering… 0%';
+    const t0 = performance.now();
+    try {
+      const out = await recordVideo({
+        THREE, renderer, scene, camera,
+        box: { cx: c.x, cy: c.y, cz: c.z, sx: sz.x, sy: sz.y, sz: sz.z },
+        path: document.getElementById('vidPath').value,
+        seconds: parseInt(document.getElementById('vidSecs').value, 10), fps: 30, width: W, height: H,
+        title: document.getElementById('vidTitle').value.trim(), subtitle: document.getElementById('vidSub').value.trim(),
+        onProgress: (f) => { status.textContent = `Rendering… ${Math.round(f * 100)}%`; },
+      });
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+      a.href = URL.createObjectURL(out.blob);
+      a.download = `${towerOn ? 'Building' : 'Floor'}_3D_${out.height}p_${stamp}.${out.ext}`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      status.textContent = `Saved ${out.width}×${out.height}, ${out.seconds.toFixed(0)} s, ${(out.blob.size / 1048576).toFixed(1)} MB ${out.ext.toUpperCase()} (made in ${((performance.now() - t0) / 1000).toFixed(0)} s).`;
+    } catch (err) {
+      status.textContent = 'Video failed: ' + (err && err.message ? err.message : err);
+    } finally {
+      capturing = false; btn.disabled = false; controls.update();
+    }
+  };
 
   const clock = new THREE.Clock();
   function animate() {

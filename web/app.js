@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Akash Thite. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -117,7 +119,7 @@ import { buildInteriors } from './interiors.js';
             <button id="rateDelBtn" type="button" class="ghost">Delete</button>
           </div>
           <div class="est-row">
-            <input id="rateSetName" type="text" maxlength="60" placeholder="Name, e.g. Pune 2026 - Oriana" />
+            <input id="rateSetName" type="text" maxlength="60" placeholder="Name, e.g. Pune 2026 - Project A" />
             <button id="rateSaveBtn" type="button">Save current rates</button>
           </div>
           <div id="rateMsg" class="est-msg"></div>

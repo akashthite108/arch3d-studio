@@ -2,6 +2,8 @@
 title Arch3D Exact Studio v2.1
 cd /d "%~dp0"
 call .venv\Scripts\activate.bat
+REM Optional: set a password so only people who know it can open the studio on Wi-Fi
+REM set ARCH3D_PASSWORD=change-me
 echo.
 echo  Arch3D Exact Studio
 echo  On this computer : http://127.0.0.1:8000

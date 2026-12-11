@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Akash Thite. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 // Building Estimate tab: combine rendered plans (x floors), parking levels, foundation and allowances.
 const root = () => document.getElementById('bldContainer');
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Akash Thite. All rights reserved.
+# Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 import csv
 import html
 import io
@@ -61,18 +63,19 @@ DEFAULT_RATES = {
 }
 
 
-# Built-in specification profiles: item wording + sample rates that follow a signed spec.
-# Users save their own profiles (rates and wording) in the rate library.
+# Built-in specification profiles: item wording + sample rates. A generic sample ships with the code;
+# project / client profiles are kept OUT of the code in data/private_profiles.json (never committed),
+# so client specifications and rates are not published with the source.
 BUILTIN_PROFILES = {
-    "Oriana World — signed spec 18.09.2026 (Aluform)": {
+    "Sample — Aluform residential spec (edit for your project)": {
         "rates": {"FLR-02": 1250, "FLR-05": 1300, "FIN-02": 200, "FIN-04": 650, "DRW-01": 32000, "DRW-02": 13500,
                   "DRW-03": 10500, "DRW-04": 5800, "DRW-05": 4200, "KIT-01": 48000, "RCC-04": 520, "RCC-03": 78000},
         "items": {
             "FLR-02": "Toilet Flooring — 600×1200 Matt Anti-Skid Vitrified",
             "FLR-05": "Toilet Wall Dado — 600×1200 Vitrified up to lintel",
-            "FLR-03": "Living / Bedroom Balcony Flooring — 600×1200 (Pavit Nastril)",
-            "FLR-04": "Dry Balcony Flooring — 600×1200 Vitrified Matt (Eternity Mist)",
-            "FIN-02": "Internal Wall: 1 Primer + 2 Putty + 2 coats OBD Acrylic (Dulux/Asian)",
+            "FLR-03": "Living / Bedroom Balcony Flooring — 600×1200 Vitrified",
+            "FLR-04": "Dry Balcony Flooring — 600×1200 Vitrified Matt",
+            "FIN-02": "Internal Wall: 1 Primer + 2 Putty + 2 coats OBD Acrylic",
             "FIN-04": "External Plaster + Texture Finish",
             "DRW-01": "Main Door — 40mm Laminated Ply Flush, 2-hr Fire Rated, Laminated Wood Frame + Hardware",
             "DRW-02": "Bedroom Door — 35mm Laminated Flush, Moulded Ply Frame, Cylindrical Lock",
@@ -83,9 +86,29 @@ BUILTIN_PROFILES = {
             "RCC-04": "Formwork — Aluform system (slab soffit + RCC wall faces)",
             "RCC-03": "Reinforcement Steel Fe500/Fe415 (95 kg/m³ slab, 140 kg/m³ walls) — thumb rule",
         },
-        "note": "Sample rates set to the signed Technical Specification — confirm with vendors.",
+        "note": "Generic sample — replace with your project's signed specification and confirmed rates.",
     },
 }
+
+
+def _load_private_profiles():
+    """Project / client profiles from data/private_profiles.json (kept local; data/ is git-ignored)."""
+    import json as _json
+    import os as _os
+    path = _os.environ.get("ARCH3D_PROFILES") or _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                                                               "data", "private_profiles.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            extra = _json.load(f)
+    except (OSError, ValueError):
+        return
+    for name, prof in (extra or {}).items():
+        if isinstance(prof, dict) and isinstance(prof.get("rates", {}), dict):
+            BUILTIN_PROFILES[str(name)[:80]] = {"rates": prof.get("rates", {}), "items": prof.get("items", {}),
+                                                "note": prof.get("note", "")}
+
+
+_load_private_profiles()
 
 
 def _extract_polys(geom):

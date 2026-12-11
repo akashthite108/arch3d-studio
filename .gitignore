@@ -42,3 +42,19 @@ Thumbs.db
 data/
 # Bundled Three.js (offline 3D) must be committed
 !web/vendor/three/build/
+
+# Client drawings & archives — never commit client files
+*.dwg
+*.dxf
+*.rar
+*.zip
+*.7z
+*.docx
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+secrets*

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Akash Thite. All rights reserved.
+# Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 """Arch3D engine: reads vector PDF / DXF floor plans, measures them, builds the 3D model and BOQ.
 
 No web code here — main.py serves it.

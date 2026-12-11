@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Akash Thite. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 // First-person walkthrough: desktop (pointer lock + WASD) and phone (touch joystick + drag to look).
 // ---------------- First-person walkthrough (shared by studio + client page) ----------------
 export function createWalkthrough(o) {

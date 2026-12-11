@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Akash Thite. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 // DWG -> DXF with LibreDWG (WebAssembly build). Usage: node dwg2dxf.mjs in.dwg out.dxf
 // One-time setup in this folder:  npm install
 import createModule from "./node_modules/@mlightcad/libredwg-web/wasm/libredwg-web.js";

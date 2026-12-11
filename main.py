@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Akash Thite. All rights reserved.
+# Proprietary and confidential. Unauthorised copying, use or distribution is prohibited. See LICENSE.
 """Arch3D Exact Studio — web server.
 
 The measuring / 3D / BOQ engine lives in engine.py (re-exported here for scripts and tests).
@@ -61,6 +63,73 @@ def session_for(request: Request) -> dict:
         s["t"] = now
         _sessions.move_to_end(sid)
         return s
+
+
+# ===================== ACCESS PASSWORD (optional) =====================
+# Set ARCH3D_PASSWORD (e.g. in start_arch3d.bat) so that only people who know it can open the studio
+# from another phone / PC on the Wi-Fi. Without it the studio stays open as before (local use).
+ACCESS_PASSWORD = os.environ.get("ARCH3D_PASSWORD", "")
+AUTH_COOKIE = "arch3d_auth"
+_AUTH_KEY = secrets.token_bytes(32)          # new key each start: logins expire when the studio restarts
+_login_fails: dict = {}
+
+
+def _auth_token():
+    import hashlib, hmac
+    return hmac.new(_AUTH_KEY, ACCESS_PASSWORD.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+_LOGIN_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in</title><style>body{font-family:Arial,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;
+justify-content:center;height:100vh;margin:0}form{background:#1e293b;padding:28px;border-radius:10px;width:280px}
+input,button{width:100%;padding:10px;margin-top:10px;border-radius:6px;border:1px solid #334155;box-sizing:border-box}
+button{background:#2563eb;color:#fff;border:0;font-weight:bold}p{color:#f87171;font-size:13px}</style></head>
+<body><form method="post" action="/login"><b>Studio sign-in</b>{msg}
+<input type="password" name="password" placeholder="Password" autofocus required/>
+<button type="submit">Sign in</button></form></body></html>"""
+
+
+@app.middleware("http")
+async def access_guard(request: Request, call_next):
+    path = request.url.path
+    if ACCESS_PASSWORD and path not in ("/login", "/favicon.ico"):
+        import hmac
+        if not hmac.compare_digest(request.cookies.get(AUTH_COOKIE, ""), _auth_token()):
+            if request.method == "GET" and not path.startswith(("/static", "/api", "/building", "/rates", "/boq", "/cad")):
+                from fastapi.responses import RedirectResponse
+                return RedirectResponse("/login", status_code=303)
+            return JSONResponse({"status": "error", "message": "Sign in first."}, status_code=401)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    return response
+
+
+@app.get("/login")
+def login_page():
+    from fastapi.responses import HTMLResponse
+    return HTMLResponse(_LOGIN_PAGE.replace("{msg}", ""))
+
+
+@app.post("/login")
+async def login_submit(request: Request):
+    import hmac
+    from fastapi.responses import HTMLResponse, RedirectResponse
+    ip = request.client.host if request.client else "?"
+    now = time.time()
+    fails = [t for t in _login_fails.get(ip, []) if now - t < 300]
+    if len(fails) >= 5:
+        return HTMLResponse(_LOGIN_PAGE.replace("{msg}", "<p>Too many attempts — wait 5 minutes.</p>"), status_code=429)
+    form = await request.form()
+    if ACCESS_PASSWORD and hmac.compare_digest(str(form.get("password", "")), ACCESS_PASSWORD):
+        _login_fails.pop(ip, None)
+        r = RedirectResponse("/", status_code=303)
+        r.set_cookie(AUTH_COOKIE, _auth_token(), max_age=12 * 3600, httponly=True, samesite="strict")
+        return r
+    fails.append(now)
+    _login_fails[ip] = fails
+    return HTMLResponse(_LOGIN_PAGE.replace("{msg}", "<p>Wrong password.</p>"), status_code=401)
 
 
 @app.middleware("http")

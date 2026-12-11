@@ -133,9 +133,9 @@ html, body { -webkit-text-size-adjust: 100%; }
 @media (max-width:760px) { .bld-forms .g2 { grid-template-columns:1fr; } }
 
   /* HD capture panel */
-  #capPanel { display: none; position: absolute; top: 12px; right: 12px; z-index: 20; width: 270px; background: #0f172aee;
+  #capPanel, .tool-panel { display: none; position: absolute; top: 12px; right: 12px; z-index: 20; width: 270px; background: #0f172aee;
     border: 1px solid #334155; border-radius: 10px; padding: 12px 14px; color: #e2e8f0; font-size: 12px; box-shadow: 0 8px 24px #0006; }
-  #capPanel .cap-h { font-weight: bold; margin-bottom: 8px; display: flex; justify-content: space-between; }
+  .tool-panel .cap-h, #capPanel .cap-h { font-weight: bold; margin-bottom: 8px; display: flex; justify-content: space-between; }
   #capPanel .cap-h span { cursor: pointer; color: #94a3b8; }
   #capPanel select { width: 100%; margin: 4px 0 8px; }
   #capPanel .cap-chk { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
@@ -143,3 +143,8 @@ html, body { -webkit-text-size-adjust: 100%; }
   #capPanel .cap-note { color: #94a3b8; font-size: 10.5px; margin: 6px 0 8px; line-height: 1.4; }
   #capPanel button { width: 100%; background: #7c3aed; }
   #capStatus { margin-top: 6px; color: #a5b4fc; min-height: 14px; }
+  .tool-panel .cap-h span { cursor: pointer; color: #94a3b8; }
+  .tool-panel select, .tool-panel input[type=text] { width: 100%; margin: 4px 0 8px; box-sizing: border-box; }
+  .tool-panel .cap-note { color: #94a3b8; font-size: 10.5px; margin: 6px 0 8px; line-height: 1.4; }
+  .tool-panel button { width: 100%; background: #be185d; }
+  .tool-status { margin-top: 6px; color: #f9a8d4; min-height: 14px; }

@@ -6,6 +6,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import { createWalkthrough } from './walk.js';
 import { buildInteriors } from './interiors.js';
+import { captureHD } from './capture.js';
   const tab2d = document.getElementById('tab2d');
   const tab3d = document.getElementById('tab3d');
   const tabBoq = document.getElementById('tabBoq');
@@ -385,7 +386,7 @@ import { buildInteriors } from './interiors.js';
   const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 1000);
   camera.position.set(22, 26, 24);
 
-  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -572,10 +573,48 @@ import { buildInteriors } from './interiors.js';
     getModel: () => currentModel, getLabels: () => roomLabels, getInteriors: () => interiorsGroup });
   document.getElementById('walkBtn').onclick = () => { showTab('3d'); walk.start(); };
   window.__arch3d = { scene, camera, controls, walk };
+
+  // ---- HD capture of the current 3D view ----
+  let capturing = false;
+  const capPanel = document.getElementById('capPanel');
+  document.getElementById('captureBtn').onclick = () => {
+    showTab('3d');
+    capPanel.style.display = capPanel.style.display === 'block' ? 'none' : 'block';
+  };
+  document.getElementById('capClose').onclick = () => { capPanel.style.display = 'none'; };
+  document.getElementById('capGo').onclick = async () => {
+    if (!currentModel) return alert('Render a 3D model first.');
+    if (walk.active()) return alert('Leave the walkthrough first (press Esc), then capture.');
+    const width = parseInt(document.getElementById('capRes').value, 10);
+    const status = document.getElementById('capStatus');
+    const btn = document.getElementById('capGo');
+    btn.disabled = true; capturing = true;
+    status.textContent = 'Rendering… 0%';
+    try {
+      const { blob, width: W, height: H } = await captureHD({
+        THREE, renderer, scene, camera, sunLight, ground, width,
+        transparent: document.getElementById('capTransparent').checked,
+        hideGround: document.getElementById('capNoGround').checked,
+        onProgress: (f) => { status.textContent = `Rendering… ${Math.round(f * 100)}%`; },
+      });
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+      a.href = URL.createObjectURL(blob);
+      a.download = `3D_view_${W}x${H}_${stamp}.png`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      status.textContent = `Saved ${W} × ${H} px (${(blob.size / 1048576).toFixed(1)} MB).`;
+    } catch (err) {
+      status.textContent = 'Capture failed: ' + (err && err.message ? err.message : err) + ' Try a smaller size.';
+    } finally {
+      capturing = false; btn.disabled = false;
+    }
+  };
   const clock = new THREE.Clock();
   function animate() {
     requestAnimationFrame(animate);
     const dt = Math.min(clock.getDelta(), 0.1);
+    if (capturing) return;                     // HD capture is drawing tiles
     if (walk.active()) walk.update(dt); else controls.update();
     renderer.render(scene, camera);
   }

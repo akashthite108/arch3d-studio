@@ -715,7 +715,11 @@ import { recordVideo } from './video.js';
         path: document.getElementById('vidPath').value,
         seconds: parseInt(document.getElementById('vidSecs').value, 10), fps: 30, width: W, height: H,
         title: document.getElementById('vidTitle').value.trim(), subtitle: document.getElementById('vidSub').value.trim(),
-        onProgress: (f) => { status.textContent = `Rendering… ${Math.round(f * 100)}%`; },
+        onProgress: (f, phase) => {
+          status.textContent = phase === 'finishing'
+            ? 'Finishing the MP4 file… (large 4K videos can take 1–3 minutes — keep this page open)'
+            : `Rendering… ${Math.round(f * 100)}%`;
+        },
       });
       const a = document.createElement('a');
       const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');

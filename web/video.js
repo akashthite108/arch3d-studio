@@ -131,10 +131,11 @@ export async function recordVideo({ THREE, renderer, scene, camera, box, path = 
           const vf = new VideoFrame(comp, { timestamp: Math.round((i * 1e6) / fps), duration: Math.round(1e6 / fps) });
           enc.encode(vf, { keyFrame: i % (fps * 2) === 0 });
           vf.close();
-          if (enc.encodeQueueSize > 6) await new Promise((r) => setTimeout(r, 5));
+          while (enc.encodeQueueSize > 4) await new Promise((r) => setTimeout(r, 10));   // keep memory low (4K)
           onProgress((i + 1) / frames);
           if (i % 3 === 0) await new Promise((r) => setTimeout(r, 0));
         }
+        onProgress(1, 'finishing');
         await enc.flush();
         if (failure) throw failure;
         muxer.finalize();

@@ -7,6 +7,7 @@ import { PointerLockControls } from 'three/addons/controls/PointerLockControls.j
 import { createWalkthrough } from './walk.js';
 import { buildInteriors } from './interiors.js';
 import { captureHD } from './capture.js';
+import { buildTower } from './tower.js';
   const tab2d = document.getElementById('tab2d');
   const tab3d = document.getElementById('tab3d');
   const tabBoq = document.getElementById('tabBoq');
@@ -436,7 +437,8 @@ import { captureHD } from './capture.js';
 
   document.getElementById('labelsBtn').onclick = (e) => {
     showLabels = !showLabels;
-    labelGroup.visible = showLabels;
+    labelGroup.visible = showLabels && !towerOn;
+    if (towerGroup) towerGroup.userData.tags.visible = showLabels;
     e.target.innerText = showLabels ? 'Room Labels: ON' : 'Room Labels: OFF';
     e.target.classList.toggle('active-tool', showLabels);
   };
@@ -610,6 +612,81 @@ import { captureHD } from './capture.js';
       capturing = false; btn.disabled = false;
     }
   };
+  // ---- Tower view: whole building stacked from the Building tab ----
+  let towerGroup = null, towerOn = false, towerBase = [];
+  const towerBtn = document.getElementById('towerBtn');
+  const savedSun = { pos: sunLight.position.clone(), l: 0, r: 0, t: 0, b: 0, far: 0 };
+  function refreshTowerMaterials() { towerBase.forEach((m) => applyMaterialsTo(m)); }
+  function setFloorView(show) {
+    if (currentModel) currentModel.visible = show;
+    labelGroup.visible = show && showLabels;
+    measureGroup.visible = show;
+    if (interiorsGroup) interiorsGroup.visible = show && showInteriors;
+  }
+  function fitTower(h, span) {
+    const c = sunLight.shadow.camera;
+    Object.assign(savedSun, { l: c.left, r: c.right, t: c.top, b: c.bottom, far: c.far });
+    const s = Math.max(span, h) * 0.75;
+    c.left = -s; c.right = s; c.top = s; c.bottom = -s; c.far = Math.max(140, h * 4 + span * 2);
+    c.updateProjectionMatrix();
+    sunLight.position.set(span * 0.9 + 20, h + 40, span * 0.7 + 18);
+    // fit the whole tower: bounding-sphere distance for the camera's field of view
+    const r = 0.5 * Math.sqrt(h * h + 2 * span * span);
+    const fov = THREE.MathUtils.degToRad(camera.fov);
+    const fitH = r / Math.sin(fov / 2), fitW = r / Math.sin(Math.atan(Math.tan(fov / 2) * camera.aspect));
+    const dist = Math.max(fitH, fitW) * 0.82;
+    const dir = new THREE.Vector3(0.62, 0.30, 0.72).normalize();
+    controls.target.set(0, h * 0.5, 0);
+    camera.position.copy(controls.target).addScaledVector(dir, dist);
+    controls.update();
+  }
+  function restoreSun() {
+    const c = sunLight.shadow.camera;
+    c.left = savedSun.l; c.right = savedSun.r; c.top = savedSun.t; c.bottom = savedSun.b; c.far = savedSun.far;
+    c.updateProjectionMatrix();
+    sunLight.position.copy(savedSun.pos);
+  }
+  async function towerOff() {
+    if (towerGroup) { scene.remove(towerGroup); towerGroup = null; towerBase = []; }
+    towerOn = false; restoreSun(); setFloorView(true);
+    document.getElementById('measureHud').innerText = '';
+    towerBtn.innerText = '🏢 Tower view'; towerBtn.classList.remove('active-tool');
+    document.getElementById('isoBtn').click();
+  }
+  towerBtn.onclick = async () => {
+    showTab('3d');
+    if (towerOn) return towerOff();
+    if (walk.active()) return alert('Leave the walkthrough first (press Esc).');
+    towerBtn.disabled = true; towerBtn.innerText = '🏢 Building…';
+    try {
+      const lay = await (await fetch('/building/tower')).json();
+      if (lay.status !== 'ok' || !lay.plans) throw new Error('Add the floor plans in the Building Estimate tab first (render a plan → Add plan).');
+      const tg = await buildTower({
+        THREE, loader, layout: lay, fallback: currentModel,
+        applyMaterials: (m) => { towerBase.push(m); applyMaterialsTo(m); },
+        makeTag: (a, b) => { const sp = makeRoomSprite(a, b); sp.scale.multiplyScalar(3); return sp; },
+        onProgress: (f) => { towerBtn.innerText = `🏢 Loading ${Math.round(f * 100)}%`; },
+      });
+      // centre on the origin like the floor view
+      const bx = new THREE.Box3().setFromObject(tg);
+      const ctr = bx.getCenter(new THREE.Vector3());
+      tg.position.x -= ctr.x; tg.position.z -= ctr.z;
+      tg.userData.tags.visible = showLabels;
+      towerGroup = tg; scene.add(tg);
+      setFloorView(false);
+      towerOn = true;
+      const sz = bx.getSize(new THREE.Vector3());
+      fitTower(lay.height, Math.max(sz.x, sz.z));
+      towerBtn.innerText = '🏢 Floor view'; towerBtn.classList.add('active-tool');
+      const miss = tg.userData.missing.length;
+      if (miss) document.getElementById('measureHud').innerText = `${miss} plan part(s) have no stored 3D model (added before this update) — shown with the same floor model. Re-add them in the Building tab for their own model.`;
+    } catch (err) {
+      alert(err && err.message ? err.message : String(err));
+      towerBtn.innerText = '🏢 Tower view';
+    } finally { towerBtn.disabled = false; }
+  };
+  window.__arch3d.tower = () => towerGroup;
+
   const clock = new THREE.Clock();
   function animate() {
     requestAnimationFrame(animate);
@@ -781,11 +858,15 @@ import { captureHD } from './capture.js';
   function applyRealisticMaterials() {
     updateShareLink();
     if (!currentModel) return;
+    applyMaterialsTo(currentModel);
+    if (towerGroup) refreshTowerMaterials();
+  }
+  function applyMaterialsTo(root) {
     const wallHex = document.getElementById('wallColor').value;
     const floorType = document.getElementById('floorStyle').value;
     const mainTex = floorType === 'oak' ? woodTex : (floorType === 'tile' ? ivoryTileTex : marbleTex);
 
-    currentModel.traverse((child) => {
+    root.traverse((child) => {
       if (!child.isMesh) return;
       child.geometry.computeVertexNormals();
       const tag = (child.name + ' ' + (child.parent ? child.parent.name : '')).toLowerCase();
@@ -915,6 +996,7 @@ import { captureHD } from './capture.js';
     labelGroup.visible = showLabels;
 
     loader.load('/model.glb?t=' + Date.now(), (gltf) => {
+      if (towerOn) towerOff();
       if (currentModel) scene.remove(currentModel);
       currentModel = gltf.scene;
       currentModel.rotation.x = -Math.PI / 2;

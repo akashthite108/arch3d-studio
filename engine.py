@@ -1692,7 +1692,7 @@ def build_3d_scene_from_geometry(
     audit = {
         "width_m": round(width_m, 2),
         "depth_m": round(depth_m, 2),
-        "height_m": round(wall_height, 2),
+        "height_m": round(wall_height, 3),
         "windows_detected": sum(o["count"] for o in (openings or {}).values() if o["kind"] in ("window", "slider")) or window_count,
         "doors_detected": sum(o["count"] for o in (openings or {}).values() if o["kind"] in ("door", "fire")) or len(door_polys),
         "rooms_labeled": len(room_labels),

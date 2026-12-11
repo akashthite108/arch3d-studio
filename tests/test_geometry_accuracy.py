@@ -730,3 +730,39 @@ def test_private_profiles_load_from_data_file(tmp_path, monkeypatch):
         bi.BUILTIN_PROFILES.clear(); bi.BUILTIN_PROFILES.update(saved)
     src = open(bi.__file__, encoding="utf-8").read()
     assert "Oriana" not in src                      # client specs are not in the code
+
+
+def test_tower_layout_orders_floors():
+    import building as bld
+    b = bld.new_building("T")
+    typ = {"id": "aaaaaaaa", "kind": "plan", "name": "Typical", "floors": 4, "height": 3.125, "level_list": [2, 3, 5, 6], "lines": []}
+    ref = {"id": "bbbbbbbb", "kind": "plan", "name": "Refuge", "floors": 2, "height": 3.125, "level_list": None, "lines": []}
+    first = {"id": "cccccccc", "kind": "plan", "name": "1st", "floors": 1, "height": 3.125, "level_list": [1], "lines": []}
+    park = {"id": "dddddddd", "kind": "parking", "name": "Parking", "floors": 1, "levels": 2, "height_total": 6.6, "gross_sqm": 1500, "lines": []}
+    terr = {"id": "eeeeeeee", "kind": "terrace", "name": "Terrace", "floors": 1, "height": 3.0, "gross_sqm": 767, "enclosed_sqm": 162, "lines": []}
+    b["parts"] = [ref, park, typ, terr, first]
+    lay = bld.tower_layout(b)
+    kinds = [lv["type"] for lv in lay["levels"]]
+    assert kinds == ["parking", "parking"] + ["plan"] * 7 + ["terrace"]
+    floors = {lv["floor"]: lv["name"] for lv in lay["levels"] if lv["type"] == "plan"}
+    assert floors == {1: "1st", 2: "Typical", 3: "Typical", 4: "Refuge", 5: "Typical", 6: "Typical", 7: "Refuge"}
+    assert lay["levels"][2]["y"] == pytest.approx(6.6)                 # first floor sits on the parking levels
+    assert lay["height"] == pytest.approx(6.6 + 7 * 3.125 + 3.0)
+
+
+def test_tower_api_stores_floor_model():
+    from fastapi.testclient import TestClient
+    c = TestClient(main.app)
+    c.post("/building/new", json={})
+    assert c.get("/building/tower").json()["plans"] == 0
+    dxf = _two_sheet_dxf()
+    c.post("/inspect", files={"file": ("t.dxf", dxf)})
+    r = c.post("/convert", files={"file": ("t.dxf", dxf)}, data={"selected_walls": "DXF | WALL", "wall_height": 3.125})
+    assert r.json()["status"] == "ok"
+    pid = c.post("/building/add", json={"kind": "plan", "name": "Typical", "floors": 4}).json()["added"]
+    lay = c.get("/building/tower").json()
+    assert lay["plans"] == 1 and all(lv["model"] for lv in lay["levels"])
+    assert lay["levels"][0]["height"] == pytest.approx(3.125)
+    g = c.get(f"/building/model/{pid}.glb")
+    assert g.status_code == 200 and g.content[:4] == b"glTF"
+    assert c.get("/building/model/../x.glb").status_code == 404

@@ -53,7 +53,7 @@ def new_building(name="Building"):
     return {"name": _name(name, "Building"), "contingency_pct": 3.0, "gst_pct": 18.0, "parts": []}
 
 
-def plan_part(boq, name, floors, flats_total=None, provisional=False):
+def plan_part(boq, name, floors, flats_total=None, provisional=False, height=None):
     """Snapshot of the current rendered plan's BOQ (its items at their current rates / wording)."""
     s = boq["summary"]
     floors = int(_num(floors, 1, 200, "floors"))
@@ -73,11 +73,14 @@ def plan_part(boq, name, floors, flats_total=None, provisional=False):
     ft = None if flats_total in (None, "", 0, "0") else int(_num(flats_total, 1, 5000, "flats"))
     title = (s.get("plan_title") or {}).get("title")
     checks = (s.get("checks") or {}).get("level")
+    tl = [int(f) for f in ((s.get("plan_title") or {}).get("floors") or []) if str(f).lstrip("-").isdigit()]
+    level_list = sorted(set(tl)) if len(set(tl)) == floors else None
     return {
         "id": uuid.uuid4().hex[:8], "kind": "plan", "name": _name(name, title or "Floor plan"),
         "floors": floors, "status": "provisional" if provisional else "measured",
         "gross_sqm": round(float(s.get("gross_slab_sqm", 0) or 0), 2), "flats_per_floor": flats_pf,
         "flats_total": ft, "confidence": checks,
+        "height": round(float(height), 3) if height else 3.0, "level_list": level_list,
         "note": ("Provisional — " if provisional else "") + f"measured plan, {flats_pf} flats/floor" + (f", confidence {checks}" if checks else ""),
         "lines": lines,
     }
@@ -144,6 +147,7 @@ def terrace_part(p):
                   "wastage_pct": 0.0, "rate": lmr, "per_flat": False, "prov": True})
     return {"id": uuid.uuid4().hex[:8], "kind": "terrace", "name": _name(p.get("name"), "Terrace / amenity floor"),
             "floors": 1, "status": "approx", "gross_sqm": round(slab_area, 2), "flats_total": None,
+            "height": round(h, 3), "enclosed_sqm": round(enc, 2),
             "note": f"Deck {slab_area:.0f} m², enclosed rooms {enc:.0f} m², open {open_area:.0f} m²"
                     + ("; shear walls measured" if sw_cum else ""),
             "lines": L}
@@ -185,7 +189,7 @@ def parking_part(p):
         add("PRK-07", "Parking electrical, lighting & fire-fighting allowance", "sq.ft", area * levels * SQM_TO_SQFT, True)
     measured = bool(col_cum or sw_cum)
     return {"id": uuid.uuid4().hex[:8], "kind": "parking", "name": _name(p.get("name"), f"Parking levels ({levels})"),
-            "floors": 1, "levels": levels, "status": "approx", "gross_sqm": round(area, 2), "flats_total": None,
+            "floors": 1, "levels": levels, "height_total": round(height, 3), "status": "approx", "gross_sqm": round(area, 2), "flats_total": None,
             "note": ("Columns / shear walls measured; " if measured else "") + "slabs & finishes approximate (area × assumed thickness)",
             "lines": L}
 
@@ -388,3 +392,45 @@ def to_xlsx_bytes(b):
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+def tower_layout(b):
+    """Vertical stacking of the building's parts for the 3D tower view (bottom to top).
+
+    Parking / basement / podium levels first, then the floor plans in floor-number order (a plan whose
+    title lists its floors takes those numbers; the others fill the remaining numbers in the order they
+    were added), then terrace / amenity floors. Foundation and allowances are not drawn."""
+    out, y = [], 0.0
+    for p in b.get("parts", []):
+        if p.get("kind") == "parking":
+            n = int(p.get("levels") or 1)
+            h = float(p.get("height_total") or 3.3 * n) / max(n, 1)
+            for i in range(n):
+                out.append({"type": "parking", "part": p["id"], "name": p["name"], "label": f"{p['name']} — level {i + 1}",
+                            "y": round(y, 3), "height": round(h, 3), "area": p.get("gross_sqm", 0)})
+                y += h
+    plans = [p for p in b.get("parts", []) if p.get("kind") == "plan"]
+    total = sum(int(p.get("floors") or 1) for p in plans)
+    slot = {}
+    for p in plans:
+        for f in p.get("level_list") or []:
+            if 1 <= f <= max(total, f) and f not in slot:
+                slot[f] = p
+    free = (f for f in range(1, total * 2 + 2) if f not in slot)
+    for p in plans:
+        need = int(p.get("floors") or 1) - sum(1 for v in slot.values() if v is p)
+        for _ in range(max(need, 0)):
+            slot[next(free)] = p
+    for f in sorted(slot):
+        p = slot[f]
+        h = float(p.get("height") or 3.0)
+        out.append({"type": "plan", "part": p["id"], "name": p["name"], "label": f"Floor {f} — {p['name']}",
+                    "floor": f, "y": round(y, 3), "height": round(h, 3)})
+        y += h
+    for p in b.get("parts", []):
+        if p.get("kind") == "terrace":
+            h = float(p.get("height") or 3.0)
+            out.append({"type": "terrace", "part": p["id"], "name": p["name"], "label": p["name"], "y": round(y, 3),
+                        "height": round(h, 3), "area": p.get("gross_sqm", 0), "enclosed": p.get("enclosed_sqm", 0)})
+            y += h
+    return {"levels": out, "height": round(y, 3), "plans": len(plans)}

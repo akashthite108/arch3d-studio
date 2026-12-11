@@ -149,6 +149,7 @@
           <option value="warm">Warm wood</option><option value="classic">Classic (dark)</option><option value="scandi">Scandinavian</option>
         </select>
         <button id="walkBtn" style="background:#16a34a;">Walkthrough</button>
+        <button id="captureBtn" style="background:#7c3aed;" title="Save the current 3D view as a high-resolution picture">📷 HD Capture</button>
       </div>
     </div>
     <div id="view2d">
@@ -168,6 +169,23 @@
     </div>
     <div id="view3d">
       <div id="measureHud"></div>
+      <div id="capPanel">
+        <div class="cap-h">📷 HD capture of this view <span id="capClose" title="Close">✕</span></div>
+        <label>Picture size
+          <select id="capRes">
+            <option value="1920">Full HD — 1920 px wide</option>
+            <option value="2560">2K — 2560 px</option>
+            <option value="3840" selected>4K — 3840 px (recommended)</option>
+            <option value="5760">6K — 5760 px</option>
+            <option value="7680">8K — 7680 px (print / poster)</option>
+          </select>
+        </label>
+        <label class="cap-chk"><input type="checkbox" id="capTransparent"/> Transparent background (PNG)</label>
+        <label class="cap-chk"><input type="checkbox" id="capNoGround"/> Hide ground plane</label>
+        <div class="cap-note">Uses the exact camera angle on screen. Room labels, interiors and sky follow the current buttons. Shadows are rendered sharper while capturing.</div>
+        <button id="capGo" type="button">Capture &amp; download PNG</button>
+        <div id="capStatus"></div>
+      </div>
     </div>
     <div id="viewBoq">
       <div id="boqContainer" style="max-width:1100px;margin:0 auto;">

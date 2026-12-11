@@ -607,7 +607,11 @@ def building_add(request: Request, payload: dict = Body(...)):
             if not S.get("boq"):
                 return _bad("Render a floor plan first, then add it.")
             part = bld.plan_part(S["boq"], payload.get("name"), payload.get("floors", 1),
-                                 payload.get("flats_total"), bool(payload.get("provisional")))
+                                 payload.get("flats_total"), bool(payload.get("provisional")),
+                                 height=(S.get("audit") or {}).get("height_m"))
+            if S.get("bytes"):                      # keep this floor's 3D model for the tower view
+                MODELS_DIR.mkdir(parents=True, exist_ok=True)
+                (MODELS_DIR / (part["id"] + ".glb")).write_bytes(S["bytes"])
         elif kind == "parking":
             part = bld.parking_part(payload)
         elif kind == "foundation":
@@ -637,6 +641,27 @@ def building_update(request: Request, payload: dict = Body(...)):
     except ValueError as e:
         return _bad(e)
     return _bld_reply(S)
+
+
+MODELS_DIR = BUILDINGS_DIR / "_models"
+PID_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+@app.get("/building/tower")
+def building_tower(request: Request):
+    lay = bld.tower_layout(_bld(session_for(request)))
+    for lv in lay["levels"]:
+        if lv["type"] == "plan":
+            lv["model"] = (MODELS_DIR / (lv["part"] + ".glb")).exists()
+    return {"status": "ok", **lay}
+
+
+@app.get("/building/model/{pid}.glb")
+def building_model(pid: str):
+    f = MODELS_DIR / (pid + ".glb")
+    if not PID_RE.match(pid) or not f.exists():
+        return JSONResponse({"status": "error", "message": "No 3D model stored for this part."}, status_code=404)
+    return FileResponse(str(f), media_type="model/gltf-binary")
 
 
 @app.delete("/building/part/{pid}")
